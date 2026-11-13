@@ -564,6 +564,62 @@ void WriteIEC61937Control(snd_ctl_t* ctl, int pcmDevice, const char* name, long 
   }
 }
 
+// hdmi-codec decides from AES0 whether a stream is a bitstream, and it makes
+// that decision when the substream starts: a compressed carrier skips the
+// sink's decoded-format limits, which is what lets an HBR burst (8 x 192 kHz)
+// open against a sink that only advertises stereo PCM. Kodi passes AESx to
+// snd_pcm_open, but a bare "hw:" device has no iec958 plugin to consume it, so
+// the bit never reached the driver. Publish it on the control interface
+// instead, while the PCM is still closed.
+void WriteIEC958Status(snd_ctl_t* ctl, bool nonAudio)
+{
+  snd_ctl_elem_list_t* list = nullptr;
+  snd_ctl_elem_list_alloca(&list);
+  if (snd_ctl_elem_list(ctl, list) < 0)
+    return;
+
+  const unsigned int count = snd_ctl_elem_list_get_count(list);
+  if (!count)
+    return;
+  if (snd_ctl_elem_list_alloc_space(list, count) < 0)
+    return;
+  if (snd_ctl_elem_list(ctl, list) < 0)
+    return;
+
+  for (unsigned int i = 0; i < snd_ctl_elem_list_get_used(list); ++i)
+  {
+    snd_ctl_elem_id_t* id = nullptr;
+    snd_ctl_elem_id_alloca(&id);
+    snd_ctl_elem_list_get_id(list, i, id);
+
+    if (strcmp(snd_ctl_elem_id_get_name(id), "IEC958 Playback Default") != 0)
+      continue;
+    if (snd_ctl_elem_id_get_interface(id) != SND_CTL_ELEM_IFACE_PCM)
+      continue;
+
+    snd_ctl_elem_value_t* elem = nullptr;
+    snd_ctl_elem_value_alloca(&elem);
+    snd_ctl_elem_value_set_id(elem, id);
+    if (snd_ctl_elem_read(ctl, elem) < 0)
+      return;
+
+    snd_aes_iec958_t status;
+    snd_ctl_elem_value_get_iec958(elem, &status);
+    /* IEC958_AES0_NONAUDIO is bit 1: set for an IEC61937 burst. */
+    const unsigned char aes0 =
+        nonAudio ? (status.status[0] | 0x02) : (status.status[0] & ~0x02);
+    if (aes0 != status.status[0])
+    {
+      status.status[0] = aes0;
+      snd_ctl_elem_value_set_iec958(elem, &status);
+      if (snd_ctl_elem_write(ctl, elem) < 0)
+        CLog::Log(LOGDEBUG, "CAESinkALSA - failed to publish AES0 for {}",
+                  nonAudio ? "passthrough" : "PCM");
+    }
+    return;
+  }
+}
+
 // Resolve "hw:CARD=Name,DEV=n" / "hw:c,n" style names to a card/device pair.
 bool ParseALSACardDevice(const std::string& device, int& card, int& pcmDevice)
 {
@@ -615,6 +671,9 @@ void ConfigureIEC61937(const std::string& device, const AEAudioFormat& format,
   snd_ctl_t* ctl = nullptr;
   if (snd_ctl_open(&ctl, ctlName, 0) < 0)
     return;
+
+  // Must precede the open: hdmi-codec reads AES0 at substream start.
+  WriteIEC958Status(ctl, passthrough);
 
   WriteIEC61937Control(ctl, pcmDevice, "IEC61937 Codec", codec, true);
   if (codec != 0)

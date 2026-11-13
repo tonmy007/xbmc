@@ -1766,6 +1766,21 @@ void CAESinkALSA::EnumerateDevice(AEDeviceInfoList &list, const std::string &dev
     if (snd_pcm_hw_params_test_rate(pcmhandle, hwparams, *rate, 0) >= 0)
       info.m_sampleRates.push_back(*rate);
 
+  /* The kernel limits a HDMI PCM device to the rates the sink declares for
+   * decoded audio. A high-bitrate IEC61937 burst is not decoded audio: it
+   * always runs at 8 x 192 kHz (or 8 x 176.4 kHz) regardless of what the sink
+   * can play, and that rate is produced by the transmitter. Offer the carrier
+   * rates here, otherwise a bitstream the user asked to passthrough is decoded
+   * only because the sink under-reports its inputs.
+   */
+  if (info.m_deviceType == AE_DEVTYPE_HDMI)
+  {
+    for (const unsigned int carrier : {176400u, 192000u})
+      if (std::find(info.m_sampleRates.begin(), info.m_sampleRates.end(), carrier) ==
+          info.m_sampleRates.end())
+        info.m_sampleRates.push_back(carrier);
+  }
+
   /* detect the channels available */
   int channels = 0;
   for (int i = ALSA_MAX_CHANNELS; i >= 1; --i)

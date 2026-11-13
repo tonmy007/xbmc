@@ -354,11 +354,9 @@ bool CEGLContextUtils::ChooseConfig(EGLint renderableType, EGLint visualId, bool
 
   if (!selected)
   {
+    // Keep the display alive: callers retry with another renderable type or visual id.
     if (errorMsg && !hdr)
-    {
       CEGLUtils::Log(LOGERROR, errorMsg);
-      Destroy();
-    }
     else if (errorMsg)
       CEGLUtils::Log(LOGINFO, errorMsg);
     return false;

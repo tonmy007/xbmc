@@ -597,9 +597,13 @@ bool ParseALSACardDevice(const std::string& device, int& card, int& pcmDevice)
 // would otherwise leave the control pointing at a bitstream while AES0
 // describes PCM, and the HDMI driver rejects the next PCM stream as
 // contradictory.
-void ConfigureIEC61937(const std::string& device, const AEAudioFormat& format)
+void ConfigureIEC61937(const std::string& device, const AEAudioFormat& format,
+                       bool passthrough)
 {
-  const int codec = IEC61937CodecIndex(format.m_streamInfo.m_type);
+  // A stream that is not being forwarded must describe a PCM carrier: the
+  // format still carries the source stream info even when the sink cannot take
+  // the bitstream, and publishing that index would contradict AES0.
+  const int codec = passthrough ? IEC61937CodecIndex(format.m_streamInfo.m_type) : 0;
 
   int card = -1;
   int pcmDevice = 0;
@@ -700,7 +704,7 @@ bool CAESinkALSA::Initialize(AEAudioFormat &format, std::string &device)
    * passthrough codec index behind makes the HDMI driver reject the stream.
    */
   if (devType == AE_DEVTYPE_HDMI || devType == AE_DEVTYPE_IEC958)
-    ConfigureIEC61937(device, format);
+    ConfigureIEC61937(device, format, m_passthrough);
 
   if (!OpenPCMDevice(device, AESParams, inconfig.channels, &m_pcm, config.get()))
   {

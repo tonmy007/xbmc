@@ -74,12 +74,20 @@ static void AlignedSize(AVCodecContext* avctx, int& width, int& height)
   height = h;
 }
 
-bool SupportsDRM()
+// Every supported hardware decoder outputs AV_PIX_FMT_DRM_PRIME frames. DRM
+// (stateful V4L2/MPP) and V4L2REQUEST (stateless V4L2 Request API) both hand
+// out importable dma-buf frames.
+bool IsSupportedHWDeviceType(AVHWDeviceType type)
+{
+  return type == AV_HWDEVICE_TYPE_DRM || type == AV_HWDEVICE_TYPE_V4L2REQUEST;
+}
+
+bool SupportsHWDecoding()
 {
   AVHWDeviceType type = AV_HWDEVICE_TYPE_NONE;
   while ((type = av_hwdevice_iterate_types(type)) != AV_HWDEVICE_TYPE_NONE)
   {
-    if (type == AV_HWDEVICE_TYPE_DRM)
+    if (IsSupportedHWDeviceType(type))
       return true;
   }
 
@@ -112,9 +120,9 @@ std::unique_ptr<CDVDVideoCodec> CDVDVideoCodecDRMPRIME::Create(CProcessInfo& pro
 
 void CDVDVideoCodecDRMPRIME::Register()
 {
-  if (!SupportsDRM())
+  if (!SupportsHWDecoding())
   {
-    CLog::Log(LOGINFO, "CDVDVideoCodecDRMPRIME: FFMPEG has no libdrm support");
+    CLog::Log(LOGINFO, "CDVDVideoCodecDRMPRIME: FFMPEG has no DRM or V4L2 request support");
     return;
   }
 
@@ -337,6 +345,13 @@ bool CDVDVideoCodecDRMPRIME::Open(CDVDStreamInfo& hints, CDVDCodecOptions& optio
       if (!device)
         device = "/dev/dri/renderD128";
     }
+    else if (pConfig->device_type == AV_HWDEVICE_TYPE_V4L2REQUEST)
+    {
+      // FFmpeg auto-detects a media device supporting the codec when no path is
+      // passed. An explicit media node can be forced for debugging.
+      if (getenv("KODI_V4L2REQUEST_MEDIA_DEVICE"))
+        device = getenv("KODI_V4L2REQUEST_MEDIA_DEVICE");
+    }
 
     CLog::Log(LOGDEBUG,
               "CDVDVideoCodecDRMPRIME::{} - creating {} hwdevice context using device: {}",
@@ -363,7 +378,13 @@ bool CDVDVideoCodecDRMPRIME::Open(CDVDStreamInfo& hints, CDVDCodecOptions& optio
   m_pCodecContext->bits_per_coded_sample = hints.bitsperpixel;
   m_pCodecContext->time_base.num = 1;
   m_pCodecContext->time_base.den = DVD_TIME_BASE;
-  m_pCodecContext->thread_count = CServiceBroker::GetCPUInfo()->GetCPUCount();
+  // Stateless V4L2 Request decoding allocates a capture surface per in-flight
+  // frame. The SoC surface pool only fits one 4K 10-bit decode thread; a higher
+  // thread count fails with ENOMEM and silently falls back to software.
+  m_pCodecContext->thread_count =
+      (pConfig->device_type == AV_HWDEVICE_TYPE_V4L2REQUEST)
+          ? 1
+          : CServiceBroker::GetCPUInfo()->GetCPUCount();
 
   if (hints.extradata)
   {

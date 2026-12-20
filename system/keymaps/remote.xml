@@ -50,11 +50,6 @@
       <volumeplus>VolumeUp</volumeplus>
       <volumeminus>VolumeDown</volumeminus>
       <mute>Mute</mute>
-      <power2>ActivateWindow(ShutdownMenu)</power2>
-      <home>ActivateWindow(Home)</home>
-      <epg>ActivateWindow(TVChannels)</epg>
-      <pageup>PageUp</pageup>
-      <pagedown>PageDown</pagedown>
       <power>ShutDown()</power>
       <myvideo>ActivateWindow(Videos)</myvideo>
       <mymusic>ActivateWindow(Music)</mymusic>
@@ -196,9 +191,6 @@
       <down>ChapterOrSceneOrBigStepBack</down>
       <back>Back</back>
       <menu>OSD</menu>
-      <epg>ActivateWindow(TVChannels)</epg>
-      <pageup>ChannelUp</pageup>
-      <pagedown>ChannelDown</pagedown>
       <contentsmenu>OSD</contentsmenu>
       <rootmenu>OSD</rootmenu>
       <start>OSD</start>
@@ -583,9 +575,6 @@
       <down>Down</down>
       <pageplus>ChannelUp</pageplus>
       <pageminus>ChannelDown</pageminus>
-      <pageup>ChannelUp</pageup>
-      <pagedown>ChannelDown</pagedown>
-      <epg>ActivateWindow(TVChannels)</epg>
     </remote>
   </FullscreenLiveTV>
   <FullscreenRadio>

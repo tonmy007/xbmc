@@ -24,26 +24,24 @@ bool CWinSystemGbmEGLContext::InitWindowSystemEGL(EGLint renderableType, EGLint 
     return false;
   }
 
-  // The display is created once and reused across renderable-type retries: a caller may
-  // ask for GLES3 first and fall back to GLES2 when the driver exposes no GLES3 configs.
-  if (m_eglContext.GetEGLDisplay() == EGL_NO_DISPLAY)
+  if (!m_eglContext.CreatePlatformDisplay(m_GBM->GetDevice().Get(), m_GBM->GetDevice().Get()))
   {
-    if (!m_eglContext.CreatePlatformDisplay(m_GBM->GetDevice().Get(), m_GBM->GetDevice().Get()))
-    {
-      return false;
-    }
+    return false;
+  }
 
-    if (!m_eglContext.InitializeDisplay(apiType))
-    {
-      m_eglContext.Destroy();
-      return false;
-    }
+  if (!m_eglContext.InitializeDisplay(apiType))
+  {
+    m_eglContext.Destroy();
+    return false;
   }
 
   m_renderableType = renderableType;
 
   if (!ChooseEGLConfig(renderableType))
+  {
+    m_eglContext.Destroy();
     return false;
+  }
 
   if (!CreateContext())
   {

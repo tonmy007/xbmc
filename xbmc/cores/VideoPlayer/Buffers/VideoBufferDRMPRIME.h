@@ -37,6 +37,7 @@ public:
   virtual uint32_t GetHeight() const { return GetPicture().iHeight; }
 
   virtual AVDRMFrameDescriptor* GetDescriptor() const = 0;
+  virtual const AVFrame* GetAVFrame() const { return nullptr; }
   virtual bool IsValid() const;
   virtual bool AcquireDescriptor() { return true; }
   virtual void ReleaseDescriptor() {}
@@ -59,6 +60,7 @@ public:
   {
     return reinterpret_cast<AVDRMFrameDescriptor*>(m_pFrame->data[0]);
   }
+  const AVFrame* GetAVFrame() const override { return m_pFrame; }
 
 protected:
   AVFrame* m_pFrame = nullptr;

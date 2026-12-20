@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<addon id="repository.dvbip"
+       name="DVB-IP Linux ARM64 Add-on Repository"
+       version="1.0.0"
+       provider-name="HiSilicon-Development">
+  <requires>
+    <import addon="xbmc.addon" version="12.0.0"/>
+  </requires>
+  <extension point="xbmc.addon.repository" name="DVB-IP Linux ARM64 Add-on Repository">
+    <dir>
+      <info compressed="true">https://hisilicon-development.github.io/repo/kodi-addons/piers/addons.xml.gz</info>
+      <checksum verify="sha256">https://hisilicon-development.github.io/repo/kodi-addons/piers/addons.xml.gz.sha256</checksum>
+      <datadir zip="true">https://hisilicon-development.github.io/repo/kodi-addons/piers</datadir>
+      <artdir>https://hisilicon-development.github.io/repo/kodi-addons/piers</artdir>
+      <hashes>sha256</hashes>
+    </dir>
+  </extension>
+  <extension point="xbmc.addon.metadata">
+    <summary lang="en_GB">DVB-IP Linux ARM64 binary add-ons for Kodi 22</summary>
+    <summary lang="zh_CN">DVB-IP Linux ARM64 Kodi 22 二进制插件库</summary>
+    <description lang="en_GB">Pre-built Linux ARM64 binary add-ons (pvr.iptvsimple, pvr.hts, inputstream.adaptive, inputstream.ffmpegdirect) for DVB-IP Kodi 22.</description>
+    <description lang="zh_CN">为 DVB-IP Linux ARM64 Kodi 22 预编译的二进制插件在线安装与更新库（包含 IPTV Simple、TvHeadend HTSP、InputStream Adaptive、FFmpeg Direct）。</description>
+    <platform>linux</platform>
+  </extension>
+</addon>

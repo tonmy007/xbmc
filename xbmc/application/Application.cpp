@@ -1967,15 +1967,6 @@ bool CApplication::PlayFile(CFileItem item, const std::string& player, bool bRes
   const auto appPlayer{GetComponent<CApplicationPlayer>()};
   const auto stackHelper{GetComponent<CApplicationStackHelper>()};
 
-  // Opening an item while the player is running reuses the same decoder, and
-  // the decoder keeps its V4L2 capture surfaces until it is destroyed. The
-  // replacement item then needs a second complete set, which the decoder CMA
-  // pool (one 4K queue) cannot provide, so a UHD -> UHD channel change freezes
-  // the picture. Closing first returns those surfaces, matching what a user
-  // gets by pressing stop before zapping.
-  if (appPlayer->IsPlaying())
-    appPlayer->ClosePlayer();
-
   if (!bRestart)
   {
     appPlayer->SetPlaySpeed(1);
@@ -2502,14 +2493,6 @@ void CApplication::Restart(bool bSamePosition)
 
   // set the requested starttime
   m_itemCurrentFile->SetStartOffset(CUtil::ConvertSecsToMilliSecs(time));
-
-  // Close the player before reopening the file. PlayFile() on a running player
-  // swaps the file in place: OpenVideoStream sees an unchanged stream hint and
-  // only resets the decoder, so the decoder keeps its V4L2 capture surfaces
-  // while the replacement asks for a second complete set. A decoder CMA pool
-  // holding one 4K queue cannot satisfy both, and the video thread ends up
-  // spinning on allocation failures with the picture frozen.
-  appPlayer->ClosePlayer();
 
   // reopen the file
   if (PlayFile(*m_itemCurrentFile, "", true))

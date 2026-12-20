@@ -52,9 +52,15 @@ private:
 
   static constexpr size_t MAX_FB_CACHE = 32;
 
+  struct DvTunnelState;
+  bool RenderDvTunnelFrame(CVideoBufferDRMPRIME* buffer, const CRect& destRect);
+  void OnDvGuiFrame(struct gbm_bo* bo, bool rendered);
+  void DestroyDvTunnel();
+
   DRMPRIME::CDmaBufIdentityCache m_fbCache{MAX_FB_CACHE, "bridge-fb"};
   CVideoBufferDRMPRIME* m_buffer = nullptr;
   CVideoBufferDRMPRIME* m_prev_buffer = nullptr;
   uint32_t m_fb_id{0};
   uint32_t m_prev_fb_id{0};
+  std::unique_ptr<DvTunnelState> m_dvTunnel;
 };

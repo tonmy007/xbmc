@@ -480,8 +480,7 @@ bool CDRMUtils::OpenDrm(bool needConnector)
     drmVersionPtr version = drmGetVersion(m_fd);
     if (version)
     {
-      if (strcmp(version->name, "amdgpu") == 0 ||
-          strcmp(version->name, "histb-vdp") == 0)
+      if (strcmp(version->name, "amdgpu") == 0)
         m_drm_quirks |= QUIRK_NEEDSPRIMARY;
       drmFreeVersion(version);
     }

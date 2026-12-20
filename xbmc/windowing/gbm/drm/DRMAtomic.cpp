@@ -94,8 +94,27 @@ void CDRMAtomic::DrmAtomicCommit(int fb_id, int flags, bool rendered, bool video
   // FindVideoPlane has made m_video_plane the output and nulled m_gui_plane.
   // Pick whichever is live.
   CDRMPlane* outputPlane = m_gui_plane ? m_gui_plane : m_video_plane;
+  const uint32_t dvFbId = m_dvTunnelFbId.load(std::memory_order_acquire);
 
-  if (rendered)
+  if (dvFbId != 0 && m_gui_plane && m_mode)
+  {
+    AddProperty(m_gui_plane, "FB_ID", dvFbId);
+    AddProperty(m_gui_plane, "CRTC_ID", m_crtc->GetCrtcId());
+    AddProperty(m_gui_plane, "SRC_X", 0);
+    AddProperty(m_gui_plane, "SRC_Y", 0);
+    AddProperty(m_gui_plane, "SRC_W", static_cast<uint64_t>(m_mode->hdisplay) << 16);
+    AddProperty(m_gui_plane, "SRC_H", static_cast<uint64_t>(m_mode->vdisplay) << 16);
+    AddProperty(m_gui_plane, "CRTC_X", 0);
+    AddProperty(m_gui_plane, "CRTC_Y", 0);
+    AddProperty(m_gui_plane, "CRTC_W", m_mode->hdisplay);
+    AddProperty(m_gui_plane, "CRTC_H", m_mode->vdisplay);
+    if (m_video_plane)
+    {
+      AddProperty(m_video_plane, "FB_ID", 0);
+      AddProperty(m_video_plane, "CRTC_ID", 0);
+    }
+  }
+  else if (rendered)
   {
     AddProperty(outputPlane, "FB_ID", fb_id);
     AddProperty(outputPlane, "CRTC_ID", m_crtc->GetCrtcId());
@@ -147,11 +166,15 @@ void CDRMAtomic::DrmAtomicCommit(int fb_id, int flags, bool rendered, bool video
     m_req = oldRequest;
 
     // update the old atomic request with the new fb id to avoid tearing
-    if (rendered)
+    if (dvFbId != 0 && m_gui_plane)
+      AddProperty(m_gui_plane, "FB_ID", dvFbId);
+    else if (rendered)
       AddProperty(outputPlane, "FB_ID", fb_id);
   }
 
   ret = drmModeAtomicCommit(m_fd, m_req->Get(), flags, nullptr);
+  if (ret < 0 && errno == EBUSY && (flags & DRM_MODE_ATOMIC_NONBLOCK))
+    ret = drmModeAtomicCommit(m_fd, m_req->Get(), flags & ~DRM_MODE_ATOMIC_NONBLOCK, nullptr);
   if (ret < 0)
   {
     CLog::LogF(LOGERROR, "atomic commit failed: {}", strerror(errno));
@@ -182,6 +205,20 @@ void CDRMAtomic::DrmAtomicCommit(int fb_id, int flags, bool rendered, bool video
 
 void CDRMAtomic::FlipPage(struct gbm_bo* bo, bool rendered, bool videoLayer, bool async)
 {
+  if (rendered && bo && m_dvTunnelActive.load(std::memory_order_acquire))
+  {
+    const bool guiActive =
+        CServiceBroker::GetGUI()->GetWindowManager().HasVisibleControls() ||
+        CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>()->HasVisibleOverlay();
+    DvGuiCallback cb;
+    {
+      std::lock_guard lock(m_dvCbLock);
+      cb = m_dvGuiCallback;
+    }
+    if (cb)
+      cb(bo, guiActive);
+  }
+
   std::unique_lock lock(m_reqLock);
 
   struct drm_fb* drm_fb = nullptr;
@@ -199,6 +236,9 @@ void CDRMAtomic::FlipPage(struct gbm_bo* bo, bool rendered, bool videoLayer, boo
     if (async && !m_need_modeset)
       flags |= DRM_MODE_ATOMIC_NONBLOCK;
   }
+
+  if (m_dvTunnelFbId.load(std::memory_order_acquire) != 0 && !m_need_modeset)
+    flags &= ~DRM_MODE_ATOMIC_NONBLOCK;
 
   if (m_need_modeset)
   {

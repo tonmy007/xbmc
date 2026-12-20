@@ -25,6 +25,8 @@ CInputStreamPVRBase::CInputStreamPVRBase(const CFileItem& fileitem)
     m_StreamProps(std::make_shared<PVR_STREAM_PROPERTIES>()),
     m_client(CServiceBroker::GetPVRManager().GetClient(fileitem))
 {
+  // Allow user-configured HDMI audio passthrough (AC-3/E-AC-3/Atmos) on live PVR streams.
+  m_realtimeAudioPassthrough = true;
   if (!m_client)
   {
     CLog::LogF(LOGERROR, "Unable to obtain pvr addon instance for item '{}'", fileitem.GetPath());

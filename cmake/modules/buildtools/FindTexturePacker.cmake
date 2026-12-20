@@ -85,6 +85,9 @@ if(NOT TARGET TexturePacker::TexturePacker::Executable)
                      "-DCMAKE_RANLIB=${CMAKE_RANLIB}"
                      "-DDEPENDS_PATH=${DEPENDS_PATH}"
                      -DKODI_SOURCE_DIR=${CMAKE_SOURCE_DIR})
+      if(CMAKE_TOOLCHAIN_FILE)
+        list(APPEND CMAKE_ARGS "-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}")
+      endif()
 
       # Create a list with an alternate separator; a pipe would split the clang-tidy header filter regex
       string(REPLACE ";" "^^" string_ARCH_DEFINES "${ARCH_DEFINES}")

@@ -145,6 +145,7 @@ private:
   int m_broadcastRangeRetries{0};
 
   std::shared_ptr<CDRMPropertyBlob> m_hdrBlob;
+  std::shared_ptr<CDRMPropertyBlob> m_dvBlob;
   KODI::UTILS::Eotf m_eotf = KODI::UTILS::Eotf::TRADITIONAL_SDR;
   KODI::UTILS::Colorimetry m_colorimetry = KODI::UTILS::Colorimetry::DEFAULT;
   std::optional<uint64_t> m_contentTypeRequested;

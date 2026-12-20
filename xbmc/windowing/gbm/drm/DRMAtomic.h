@@ -12,8 +12,10 @@
 #include "threads/CriticalSection.h"
 #include "utils/log.h"
 
+#include <atomic>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <vector>
@@ -50,6 +52,17 @@ public:
   //! Commit one property on its own, for when no frame follows to carry it
   bool CommitProperty(CDRMObject* object, const char* name, uint64_t value);
 
+  using DvGuiCallback = std::function<void(struct gbm_bo* bo, bool rendered)>;
+  void SetDvTunnelActive(bool active) { m_dvTunnelActive.store(active, std::memory_order_release); }
+  bool IsDvTunnelActive() const { return m_dvTunnelActive.load(std::memory_order_acquire); }
+  void SetDvTunnelFb(uint32_t fbId) { m_dvTunnelFbId.store(fbId, std::memory_order_release); }
+  uint32_t GetDvTunnelFb() const { return m_dvTunnelFbId.load(std::memory_order_acquire); }
+  void SetDvGuiCallback(DvGuiCallback cb)
+  {
+    std::lock_guard lock(m_dvCbLock);
+    m_dvGuiCallback = std::move(cb);
+  }
+
   // Probe whether any DRM device supports atomic modesetting, with no
   // connector required. Used to decide atomic-vs-legacy before falling back.
   static bool SupportsAtomicModesetting();
@@ -59,6 +72,10 @@ private:
 
   bool m_need_modeset{true};
   bool m_active = true;
+  std::atomic<bool> m_dvTunnelActive{false};
+  std::atomic<uint32_t> m_dvTunnelFbId{0};
+  CCriticalSection m_dvCbLock;
+  DvGuiCallback m_dvGuiCallback;
 
   class CDRMAtomicRequest
   {

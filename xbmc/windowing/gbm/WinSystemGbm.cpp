@@ -753,6 +753,15 @@ void CWinSystemGbm::SetColorimetry(const VideoPicture* videoPicture)
   // "Default", with the sink inferring primaries from the transmitted mode
   // (HD resolution -> BT.709, SD resolution -> BT.601).
   KODI::UTILS::Colorimetry scanoutColorimetry;
+  auto* crtc = drm->GetCrtc();
+  const bool histbDv = videoPicture && videoPicture->hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION &&
+                       crtc && crtc->SupportsProperty("DOLBY_VISION_METADATA") &&
+                       getenv("KODI_DISABLE_HISTB_DV") == nullptr;
+  if (histbDv)
+  {
+    scanoutColorimetry = KODI::UTILS::Colorimetry::DEFAULT;
+  }
+  else
   switch (colorimetry)
   {
     case KODI::UTILS::Colorimetry::BT2020_YCC:
@@ -855,6 +864,57 @@ bool CWinSystemGbm::SetHDR(const VideoPicture* videoPicture)
   auto connector = drm->GetConnector();
   if (!connector)
     return false;
+
+  auto* crtc = drm->GetCrtc();
+  const bool histbDvCap =
+      crtc && crtc->SupportsProperty("DOLBY_VISION_METADATA") &&
+      getenv("KODI_DISABLE_HISTB_DV") == nullptr;
+  const bool wantDv =
+      videoPicture && videoPicture->hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION && histbDvCap;
+
+  if (wantDv)
+  {
+    if (connector->SupportsProperty("HDR_OUTPUT_METADATA"))
+      drm->AddProperty(connector, "HDR_OUTPUT_METADATA", 0);
+    m_hdrBlob.reset();
+
+    uint8_t sentinel = 1;
+    if (const char* vsifEnv = getenv("KODI_HISTB_DV_VSIF"))
+    {
+      if (strcmp(vsifEnv, "2") == 0)
+        sentinel = 2;
+    }
+
+    auto blob = std::make_shared<CDRMPropertyBlob>(drm->GetFileDescriptor(), &sentinel, 1);
+    if (blob->IsValid())
+    {
+      m_dvBlob = std::move(blob);
+      drm->SetDvTunnelActive(true);
+      drm->AddBlobProperty(crtc, "DOLBY_VISION_METADATA", m_dvBlob);
+      drm->SetActive(true);
+      CLog::Log(LOGINFO, "CWinSystemGbm::SetHDR - enabled HiSTB TV-Led Dolby Vision tunneling (vsif={})",
+                sentinel);
+    }
+    else
+    {
+      drm->SetDvTunnelActive(false);
+      CLog::LogF(LOGERROR, "failed to create DOLBY_VISION_METADATA sentinel blob");
+    }
+
+    m_eotf = KODI::UTILS::Eotf::TRADITIONAL_SDR;
+    return false;
+  }
+
+  if (m_dvBlob)
+  {
+    drm->SetDvTunnelActive(false);
+    drm->SetDvTunnelFb(0);
+    if (crtc && crtc->SupportsProperty("DOLBY_VISION_METADATA"))
+      drm->AddProperty(crtc, "DOLBY_VISION_METADATA", 0);
+    m_dvBlob.reset();
+    drm->SetActive(true);
+    CLog::Log(LOGINFO, "CWinSystemGbm::SetHDR - disabled HiSTB TV-Led Dolby Vision tunneling");
+  }
 
   if (!videoPicture)
   {

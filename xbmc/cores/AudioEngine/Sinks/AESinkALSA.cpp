@@ -473,223 +473,6 @@ snd_pcm_chmap_t* CAESinkALSA::SelectALSAChannelMap(const CAEChannelInfo& info)
   return chmap;
 }
 
-
-namespace
-{
-// HiSilicon Hi3798CV200 (histb) HDMI audio carries compressed streams as
-// IEC61937 bursts. The kernel exposes the transport description as per-PCM ALSA
-// controls that must be programmed before the DAI starts; hardware without this
-// transport simply has no such controls and these calls are no-ops.
-int IEC61937CodecIndex(CAEStreamInfo::DataType type)
-{
-  switch (type)
-  {
-    case CAEStreamInfo::STREAM_TYPE_AC3:
-      return 1; // AC-3
-    case CAEStreamInfo::STREAM_TYPE_DTS_512:
-    case CAEStreamInfo::STREAM_TYPE_DTS_1024:
-    case CAEStreamInfo::STREAM_TYPE_DTS_2048:
-    case CAEStreamInfo::STREAM_TYPE_DTSHD_CORE:
-      return 2; // DTS
-    case CAEStreamInfo::STREAM_TYPE_EAC3:
-      return 3; // E-AC-3
-    case CAEStreamInfo::STREAM_TYPE_DTSHD:
-    case CAEStreamInfo::STREAM_TYPE_DTSHD_MA:
-      return 4; // DTS-HD
-    case CAEStreamInfo::STREAM_TYPE_MLP:
-    case CAEStreamInfo::STREAM_TYPE_TRUEHD:
-      return 5; // MLP / TrueHD
-    default:
-      return 0; // PCM, no compressed carrier to describe
-  }
-}
-
-// Carrier rate of the IEC61937 stream, which is what the HDMI link clocks.
-unsigned int IEC61937CarrierRate(const CAEStreamInfo& info, unsigned int fallback)
-{
-  const unsigned int rate = info.m_sampleRate ? info.m_sampleRate : fallback;
-  switch (info.m_type)
-  {
-    case CAEStreamInfo::STREAM_TYPE_EAC3:
-      return rate * 4; // E-AC-3 uses a 4x carrier
-    case CAEStreamInfo::STREAM_TYPE_DTSHD:
-    case CAEStreamInfo::STREAM_TYPE_DTSHD_MA:
-    case CAEStreamInfo::STREAM_TYPE_MLP:
-    case CAEStreamInfo::STREAM_TYPE_TRUEHD:
-      return (rate % 44100) == 0 ? 176400 : 192000; // HBR carrier
-    default:
-      return rate;
-  }
-}
-
-void WriteIEC61937Control(snd_ctl_t* ctl, int pcmDevice, const char* name, long value,
-                          bool enumerated)
-{
-  snd_ctl_elem_list_t* list = nullptr;
-  snd_ctl_elem_list_alloca(&list);
-  if (snd_ctl_elem_list(ctl, list) < 0)
-    return;
-
-  const unsigned int count = snd_ctl_elem_list_get_count(list);
-  if (!count)
-    return;
-  if (snd_ctl_elem_list_alloc_space(list, count) < 0)
-    return;
-  if (snd_ctl_elem_list(ctl, list) < 0)
-    return;
-
-  for (unsigned int i = 0; i < snd_ctl_elem_list_get_used(list); ++i)
-  {
-    snd_ctl_elem_id_t* id = nullptr;
-    snd_ctl_elem_id_alloca(&id);
-    snd_ctl_elem_list_get_id(list, i, id);
-
-    if (strcmp(snd_ctl_elem_id_get_name(id), name) != 0)
-      continue;
-    if (static_cast<int>(snd_ctl_elem_id_get_device(id)) != pcmDevice)
-      continue;
-
-    snd_ctl_elem_value_t* elem = nullptr;
-    snd_ctl_elem_value_alloca(&elem);
-    snd_ctl_elem_value_set_id(elem, id);
-    if (enumerated)
-      snd_ctl_elem_value_set_enumerated(elem, 0, static_cast<unsigned int>(value));
-    else
-      snd_ctl_elem_value_set_integer(elem, 0, value);
-    if (snd_ctl_elem_write(ctl, elem) < 0)
-      CLog::Log(LOGDEBUG, "CAESinkALSA - failed to set {}={}", name, value);
-    else
-      CLog::Log(LOGDEBUG, "CAESinkALSA - {}={}", name, value);
-    return;
-  }
-}
-
-// hdmi-codec decides from AES0 whether a stream is a bitstream, and it makes
-// that decision when the substream starts: a compressed carrier skips the
-// sink's decoded-format limits, which is what lets an HBR burst (8 x 192 kHz)
-// open against a sink that only advertises stereo PCM. Kodi passes AESx to
-// snd_pcm_open, but a bare "hw:" device has no iec958 plugin to consume it, so
-// the bit never reached the driver. Publish it on the control interface
-// instead, while the PCM is still closed.
-void WriteIEC958Status(snd_ctl_t* ctl, bool nonAudio)
-{
-  snd_ctl_elem_list_t* list = nullptr;
-  snd_ctl_elem_list_alloca(&list);
-  if (snd_ctl_elem_list(ctl, list) < 0)
-    return;
-
-  const unsigned int count = snd_ctl_elem_list_get_count(list);
-  if (!count)
-    return;
-  if (snd_ctl_elem_list_alloc_space(list, count) < 0)
-    return;
-  if (snd_ctl_elem_list(ctl, list) < 0)
-    return;
-
-  for (unsigned int i = 0; i < snd_ctl_elem_list_get_used(list); ++i)
-  {
-    snd_ctl_elem_id_t* id = nullptr;
-    snd_ctl_elem_id_alloca(&id);
-    snd_ctl_elem_list_get_id(list, i, id);
-
-    if (strcmp(snd_ctl_elem_id_get_name(id), "IEC958 Playback Default") != 0)
-      continue;
-    if (snd_ctl_elem_id_get_interface(id) != SND_CTL_ELEM_IFACE_PCM)
-      continue;
-
-    snd_ctl_elem_value_t* elem = nullptr;
-    snd_ctl_elem_value_alloca(&elem);
-    snd_ctl_elem_value_set_id(elem, id);
-    if (snd_ctl_elem_read(ctl, elem) < 0)
-      return;
-
-    snd_aes_iec958_t status;
-    snd_ctl_elem_value_get_iec958(elem, &status);
-    /* IEC958_AES0_NONAUDIO is bit 1: set for an IEC61937 burst. */
-    const unsigned char aes0 =
-        nonAudio ? (status.status[0] | 0x02) : (status.status[0] & ~0x02);
-    if (aes0 != status.status[0])
-    {
-      status.status[0] = aes0;
-      snd_ctl_elem_value_set_iec958(elem, &status);
-      if (snd_ctl_elem_write(ctl, elem) < 0)
-        CLog::Log(LOGDEBUG, "CAESinkALSA - failed to publish AES0 for {}",
-                  nonAudio ? "passthrough" : "PCM");
-    }
-    return;
-  }
-}
-
-// Resolve "hw:CARD=Name,DEV=n" / "hw:c,n" style names to a card/device pair.
-bool ParseALSACardDevice(const std::string& device, int& card, int& pcmDevice)
-{
-  const size_t cardPos = device.find("CARD=");
-  if (cardPos != std::string::npos)
-  {
-    const size_t end = device.find(',', cardPos);
-    const std::string cardName = device.substr(cardPos + 5, end - cardPos - 5);
-    card = snd_card_get_index(cardName.c_str());
-  }
-  else
-  {
-    int dev = 0;
-    if (sscanf(device.c_str(), "hw:%d,%d", &card, &dev) == 2 ||
-        sscanf(device.c_str(), "plughw:%d,%d", &card, &dev) == 2)
-      pcmDevice = dev;
-  }
-
-  const size_t devPos = device.find("DEV=");
-  if (devPos != std::string::npos)
-    pcmDevice = atoi(device.c_str() + devPos + 4);
-
-  return card >= 0;
-}
-
-// Write the transport description while the PCM is still closed: hdmi-codec
-// rejects these controls with -EBUSY as soon as the DAI is busy.
-//
-// This also runs for linear PCM, where the codec index is 0.  The kernel keeps
-// the last value until it is rewritten, so a passthrough track (DTS-HD, say)
-// would otherwise leave the control pointing at a bitstream while AES0
-// describes PCM, and the HDMI driver rejects the next PCM stream as
-// contradictory.
-void ConfigureIEC61937(const std::string& device, const AEAudioFormat& format,
-                       bool passthrough)
-{
-  // A stream that is not being forwarded must describe a PCM carrier: the
-  // format still carries the source stream info even when the sink cannot take
-  // the bitstream, and publishing that index would contradict AES0.
-  const int codec = passthrough ? IEC61937CodecIndex(format.m_streamInfo.m_type) : 0;
-
-  int card = -1;
-  int pcmDevice = 0;
-  if (!ParseALSACardDevice(device, card, pcmDevice))
-    return;
-
-  char ctlName[32];
-  snprintf(ctlName, sizeof(ctlName), "hw:%d", card);
-  snd_ctl_t* ctl = nullptr;
-  if (snd_ctl_open(&ctl, ctlName, 0) < 0)
-    return;
-
-  // Must precede the open: hdmi-codec reads AES0 at substream start.
-  WriteIEC958Status(ctl, passthrough);
-
-  WriteIEC61937Control(ctl, pcmDevice, "IEC61937 Codec", codec, true);
-  if (codec != 0)
-  {
-    if (format.m_streamInfo.m_sampleRate)
-      WriteIEC61937Control(ctl, pcmDevice, "IEC61937 Content Rate",
-                           format.m_streamInfo.m_sampleRate, false);
-    if (format.m_streamInfo.m_channels)
-      WriteIEC61937Control(ctl, pcmDevice, "IEC61937 Content Channels",
-                           format.m_streamInfo.m_channels, false);
-  }
-
-  snd_ctl_close(ctl);
-}
-} // namespace
-
 void CAESinkALSA::GetAESParams(const AEAudioFormat& format, std::string& params)
 {
   if (m_passthrough)
@@ -731,9 +514,6 @@ bool CAESinkALSA::Initialize(AEAudioFormat &format, std::string &device)
   {
     inconfig.format   = AE_FMT_S16NE;
     m_passthrough     = true;
-    // Open the link at the IEC61937 carrier rate, not the content rate.
-    inconfig.sampleRate = IEC61937CarrierRate(format.m_streamInfo, inconfig.sampleRate);
-    format.m_sampleRate = inconfig.sampleRate;
   }
   else
   {
@@ -758,12 +538,6 @@ bool CAESinkALSA::Initialize(AEAudioFormat &format, std::string &device)
 
   /* get the sound config */
   std::unique_ptr<snd_config_t, SndConfigDeleter> config = SndConfigCopy(snd_config);
-
-  /* Publish the transport description for PCM too: leaving a previous
-   * passthrough codec index behind makes the HDMI driver reject the stream.
-   */
-  if (devType == AE_DEVTYPE_HDMI || devType == AE_DEVTYPE_IEC958)
-    ConfigureIEC61937(device, format, m_passthrough);
 
   if (!OpenPCMDevice(device, AESParams, inconfig.channels, &m_pcm, config.get()))
   {
@@ -1417,12 +1191,6 @@ void CAESinkALSA::EnumerateDevicesEx(AEDeviceInfoList &list, bool force)
        * found by the enumeration process. Skip them as well ("hw", "dmix",
        * "plughw", "dsnoop"). */
 
-      else if (const char* hdmiPcm = getenv("KODI_ALSA_HDMI_PCM");
-               hdmiPcm && *hdmiPcm && strcmp(name, hdmiPcm) == 0)
-      {
-        /* Platform-named HDMI PCM (commonly a plain "hw:" device on SoCs). */
-        EnumerateDevice(list, name, desc ? desc : name, config.get());
-      }
       else if (baseName != "default"
             && baseName != "surround40"
             && baseName != "surround41"
@@ -1567,14 +1335,6 @@ void CAESinkALSA::EnumerateDevicesEx(AEDeviceInfoList &list, bool force)
 
 AEDeviceType CAESinkALSA::AEDeviceTypeFromName(const std::string &name)
 {
-  // SoC HDMI PCMs are often exposed as plain "hw:" devices; allow the platform to
-  // name its HDMI PCM explicitly so passthrough capabilities get advertised.
-  const char* hdmiPcm = getenv("KODI_ALSA_HDMI_PCM");
-  if (hdmiPcm && !*hdmiPcm)
-    hdmiPcm = nullptr;
-  if (hdmiPcm && name == hdmiPcm)
-    return AE_DEVTYPE_HDMI;
-
   if (name.substr(0, 4) == "hdmi")
     return AE_DEVTYPE_HDMI;
   else if (name.substr(0, 6) == "iec958" || name.substr(0, 5) == "spdif")
@@ -1765,21 +1525,6 @@ void CAESinkALSA::EnumerateDevice(AEDeviceInfoList &list, const std::string &dev
   for (unsigned int *rate = ALSASampleRateList; *rate != 0; ++rate)
     if (snd_pcm_hw_params_test_rate(pcmhandle, hwparams, *rate, 0) >= 0)
       info.m_sampleRates.push_back(*rate);
-
-  /* The kernel limits a HDMI PCM device to the rates the sink declares for
-   * decoded audio. A high-bitrate IEC61937 burst is not decoded audio: it
-   * always runs at 8 x 192 kHz (or 8 x 176.4 kHz) regardless of what the sink
-   * can play, and that rate is produced by the transmitter. Offer the carrier
-   * rates here, otherwise a bitstream the user asked to passthrough is decoded
-   * only because the sink under-reports its inputs.
-   */
-  if (info.m_deviceType == AE_DEVTYPE_HDMI)
-  {
-    for (const unsigned int carrier : {176400u, 192000u})
-      if (std::find(info.m_sampleRates.begin(), info.m_sampleRates.end(), carrier) ==
-          info.m_sampleRates.end())
-        info.m_sampleRates.push_back(carrier);
-  }
 
   /* detect the channels available */
   int channels = 0;

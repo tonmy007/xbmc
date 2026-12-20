@@ -74,20 +74,12 @@ static void AlignedSize(AVCodecContext* avctx, int& width, int& height)
   height = h;
 }
 
-// Every supported hardware decoder outputs AV_PIX_FMT_DRM_PRIME frames. DRM
-// (stateful V4L2/MPP) and V4L2REQUEST (stateless V4L2 Request API) both hand
-// out importable dma-buf frames.
-bool IsSupportedHWDeviceType(AVHWDeviceType type)
-{
-  return type == AV_HWDEVICE_TYPE_DRM || type == AV_HWDEVICE_TYPE_V4L2REQUEST;
-}
-
-bool SupportsHWDecoding()
+bool SupportsDRM()
 {
   AVHWDeviceType type = AV_HWDEVICE_TYPE_NONE;
   while ((type = av_hwdevice_iterate_types(type)) != AV_HWDEVICE_TYPE_NONE)
   {
-    if (IsSupportedHWDeviceType(type))
+    if (type == AV_HWDEVICE_TYPE_DRM)
       return true;
   }
 
@@ -107,6 +99,14 @@ CDVDVideoCodecDRMPRIME::~CDVDVideoCodecDRMPRIME()
 {
   av_frame_free(&m_pFrame);
   avcodec_free_context(&m_pCodecContext);
+  if (m_dvCaptureSizeOverride)
+  {
+    if (m_hadPrevCaptureSize)
+      setenv("HISTB_V4L2REQUEST_MAX_CAPTURE_SIZE", m_prevCaptureSize.c_str(), 1);
+    else
+      unsetenv("HISTB_V4L2REQUEST_MAX_CAPTURE_SIZE");
+    m_dvCaptureSizeOverride = false;
+  }
 }
 
 std::unique_ptr<CDVDVideoCodec> CDVDVideoCodecDRMPRIME::Create(CProcessInfo& processInfo)
@@ -120,9 +120,9 @@ std::unique_ptr<CDVDVideoCodec> CDVDVideoCodecDRMPRIME::Create(CProcessInfo& pro
 
 void CDVDVideoCodecDRMPRIME::Register()
 {
-  if (!SupportsHWDecoding())
+  if (!SupportsDRM())
   {
-    CLog::Log(LOGINFO, "CDVDVideoCodecDRMPRIME: FFMPEG has no DRM or V4L2 request support");
+    CLog::Log(LOGINFO, "CDVDVideoCodecDRMPRIME: FFMPEG has no libdrm support");
     return;
   }
 
@@ -345,13 +345,6 @@ bool CDVDVideoCodecDRMPRIME::Open(CDVDStreamInfo& hints, CDVDCodecOptions& optio
       if (!device)
         device = "/dev/dri/renderD128";
     }
-    else if (pConfig->device_type == AV_HWDEVICE_TYPE_V4L2REQUEST)
-    {
-      // FFmpeg auto-detects a media device supporting the codec when no path is
-      // passed. An explicit media node can be forced for debugging.
-      if (getenv("KODI_V4L2REQUEST_MEDIA_DEVICE"))
-        device = getenv("KODI_V4L2REQUEST_MEDIA_DEVICE");
-    }
 
     CLog::Log(LOGDEBUG,
               "CDVDVideoCodecDRMPRIME::{} - creating {} hwdevice context using device: {}",
@@ -378,13 +371,35 @@ bool CDVDVideoCodecDRMPRIME::Open(CDVDStreamInfo& hints, CDVDCodecOptions& optio
   m_pCodecContext->bits_per_coded_sample = hints.bitsperpixel;
   m_pCodecContext->time_base.num = 1;
   m_pCodecContext->time_base.den = DVD_TIME_BASE;
-  // Stateless V4L2 Request decoding allocates a capture surface per in-flight
-  // frame. The SoC surface pool only fits one 4K 10-bit decode thread; a higher
-  // thread count fails with ENOMEM and silently falls back to software.
-  m_pCodecContext->thread_count =
-      (pConfig->device_type == AV_HWDEVICE_TYPE_V4L2REQUEST)
-          ? 1
-          : CServiceBroker::GetCPUInfo()->GetCPUCount();
+  if (pConfig && pConfig->device_type == AV_HWDEVICE_TYPE_V4L2REQUEST)
+  {
+    m_pCodecContext->thread_count = 1;
+#if defined(HAVE_GBM)
+    if (hints.codec == AV_CODEC_ID_HEVC &&
+        (hints.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION || hints.dovi.dv_profile != 0) &&
+        getenv("KODI_DISABLE_HISTB_DV") == nullptr)
+    {
+      auto winSystem =
+          dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbm*>(CServiceBroker::GetWinSystem());
+      auto drm = winSystem ? winSystem->GetDrm() : nullptr;
+      auto crtc = drm ? drm->GetCrtc() : nullptr;
+      if (crtc && crtc->SupportsProperty("DOLBY_VISION_METADATA"))
+      {
+        const char* prev = getenv("HISTB_V4L2REQUEST_MAX_CAPTURE_SIZE");
+        m_hadPrevCaptureSize = (prev != nullptr);
+        if (prev)
+          m_prevCaptureSize = prev;
+        setenv("HISTB_V4L2REQUEST_MAX_CAPTURE_SIZE", "3840x2160", 1);
+        m_dvCaptureSizeOverride = true;
+        CLog::Log(LOGINFO,
+                  "CDVDVideoCodecDRMPRIME::{} - forcing linear NV15 capture for HiSTB Dolby Vision",
+                  __FUNCTION__);
+      }
+    }
+#endif
+  }
+  else
+    m_pCodecContext->thread_count = CServiceBroker::GetCPUInfo()->GetCPUCount();
 
   if (hints.extradata)
   {
@@ -589,6 +604,9 @@ void CDVDVideoCodecDRMPRIME::SetPictureParams(VideoPicture* pVideoPicture)
 
   pVideoPicture->hdrType = m_hints.hdrType;
   pVideoPicture->hdrTypeAlt = StreamHdrType::HDR_TYPE_NONE;
+
+  if (av_frame_get_side_data(m_pFrame, AV_FRAME_DATA_DOVI_METADATA) != nullptr)
+    pVideoPicture->hdrType = StreamHdrType::HDR_TYPE_DOLBYVISION;
 
   if (pVideoPicture->hdrType == StreamHdrType::HDR_TYPE_HDR10 ||
       pVideoPicture->hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION)

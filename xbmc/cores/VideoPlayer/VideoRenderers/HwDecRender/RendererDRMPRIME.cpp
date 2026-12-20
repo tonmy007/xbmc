@@ -43,10 +43,6 @@ CRendererDRMPRIME::~CRendererDRMPRIME()
 CBaseRenderer* CRendererDRMPRIME::Create(CVideoBuffer* buffer)
 {
   auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
-  CLog::LogF(LOGDEBUG, "drm_prime create: useprimedecoder={} useprimerenderer={}",
-             settings->GetBool(CSettings::SETTING_VIDEOPLAYER_USEPRIMEDECODER),
-             settings->GetInt(CSettings::SETTING_VIDEOPLAYER_USEPRIMERENDERER));
-
   if (!settings->GetBool(CSettings::SETTING_VIDEOPLAYER_USEPRIMEDECODER))
     return nullptr;
 
@@ -54,10 +50,7 @@ CBaseRenderer* CRendererDRMPRIME::Create(CVideoBuffer* buffer)
   {
     auto buf = dynamic_cast<CVideoBufferDRMPRIME*>(buffer);
     if (!buf)
-    {
-      CLog::LogF(LOGDEBUG, "drm_prime create: buffer is not a DRM PRIME buffer");
       return nullptr;
-    }
 
     auto winSystem = static_cast<CWinSystemGbm*>(CServiceBroker::GetWinSystem());
     if (!winSystem)
@@ -68,10 +61,7 @@ CBaseRenderer* CRendererDRMPRIME::Create(CVideoBuffer* buffer)
       return nullptr;
 
     if (!buf->AcquireDescriptor())
-    {
-      CLog::LogF(LOGDEBUG, "drm_prime create: AcquireDescriptor failed");
       return nullptr;
-    }
 
     AVDRMFrameDescriptor* desc = buf->GetDescriptor();
     if (!desc)
@@ -90,20 +80,10 @@ CBaseRenderer* CRendererDRMPRIME::Create(CVideoBuffer* buffer)
 
     auto gui = drm->GetGuiPlane();
     if (!gui)
-    {
-      CLog::LogF(LOGDEBUG, "drm_prime create: no gui plane");
       return nullptr;
-    }
-
-    CLog::LogF(LOGDEBUG, "drm_prime create: buffer format {} modifier {:#x} {}x{}", format,
-               modifier, width, height);
 
     if (!drm->FindVideoAndGuiPlane(format, modifier, width, height))
-    {
-      CLog::LogF(LOGDEBUG, "drm_prime create: no video plane for format {} modifier {:#x}", format,
-                 modifier);
       return nullptr;
-    }
 
     return new CRendererDRMPRIME();
   }

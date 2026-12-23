@@ -23,6 +23,9 @@
 #include "utils/SystemInfo.h"
 #include "utils/log.h"
 
+#include <algorithm>
+#include <cmath>
+
 #if defined(HAVE_GBM)
 #include "windowing/gbm/WinSystemGbm.h"
 #endif
@@ -30,6 +33,7 @@
 extern "C"
 {
 #include <libavcodec/avcodec.h>
+#include <libavutil/dovi_meta.h>
 #include <libavutil/error.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/opt.h>
@@ -85,6 +89,114 @@ bool SupportsDRM()
 
   return false;
 }
+
+#if defined(HAVE_GBM)
+const char* DvModeName(KODI::WINDOWING::GBM::DvOutputMode mode)
+{
+  switch (mode)
+  {
+    case KODI::WINDOWING::GBM::DvOutputMode::TV_TUNNEL:
+      return "TV_TUNNEL";
+    case KODI::WINDOWING::GBM::DvOutputMode::HDR10_FALLBACK:
+      return "HDR10_FALLBACK";
+    case KODI::WINDOWING::GBM::DvOutputMode::SDR_FALLBACK:
+      return "SDR_FALLBACK";
+    default:
+      return "NORMAL";
+  }
+}
+
+// ST2084 EOTF: input PQ code normalized [0,1], output nits.
+double DvPqToNits(double pq)
+{
+  constexpr double m1 = 2610.0 / 16384.0;
+  constexpr double m2 = 2523.0 / 32.0;
+  constexpr double c1 = 3424.0 / 4096.0;
+  constexpr double c2 = 2413.0 / 4096.0 * 32.0;
+  constexpr double c3 = 2392.0 / 4096.0 * 32.0;
+  if (pq <= 0.0)
+    return 0.0;
+  const double y = std::pow(pq, 1.0 / m2);
+  const double num = std::max(0.0, y - c1);
+  const double den = std::max(1e-12, c2 - c3 * y);
+  return 10000.0 * std::pow(num / den, 1.0 / m1);
+}
+
+// Dolby P5/P8 HDR10 fallback metadata: RPU L6 first, then L1 max/avg PQ, then
+// source_min/max_pq from the color metadata. Units: L6 max_luminance is nits,
+// L6 min_luminance is 0.0001 nits; MaxCLL/MaxFALL are nits.
+void FillDvHdr10Metadata(const AVDOVIMetadata* dovi,
+                         AVMasteringDisplayMetadata& disp,
+                         AVContentLightMetadata& light,
+                         const char*& source)
+{
+  const AVDOVIDmData* l6 = av_dovi_find_level(dovi, 6);
+  const AVDOVIDmData* l1 = av_dovi_find_level(dovi, 1);
+  const AVDOVIColorMetadata* cm = av_dovi_get_color(dovi);
+
+  double maxNits = 0.0;
+  double minNits = 0.0001;
+  double cllNits = 0.0;
+  double fallNits = 0.0;
+  if (l6 && l6->l6.max_luminance > 0)
+  {
+    maxNits = l6->l6.max_luminance;
+    minNits = std::max(0.0001, l6->l6.min_luminance * 0.0001);
+    cllNits = l6->l6.max_cll > 0 ? l6->l6.max_cll : maxNits;
+    fallNits = l6->l6.max_fall > 0 ? l6->l6.max_fall : cllNits;
+    source = "RPU_L6";
+  }
+  else if (l1 && l1->l1.max_pq > 0 && l1->l1.max_pq <= 4095)
+  {
+    maxNits = DvPqToNits(l1->l1.max_pq / 4095.0);
+    minNits = l1->l1.min_pq > 0 ? std::max(0.0001, DvPqToNits(l1->l1.min_pq / 4095.0)) : 0.0001;
+    cllNits = maxNits;
+    fallNits = l1->l1.avg_pq > 0 ? DvPqToNits(l1->l1.avg_pq / 4095.0) : maxNits;
+    source = "RPU_L1_approx";
+  }
+  else if (cm && cm->source_max_pq > 0 && cm->source_max_pq <= 4095)
+  {
+    maxNits = DvPqToNits(cm->source_max_pq / 4095.0);
+    minNits = cm->source_min_pq > 0 ? std::max(0.0001, DvPqToNits(cm->source_min_pq / 4095.0))
+                                    : 0.0001;
+    cllNits = maxNits;
+    fallNits = maxNits;
+    source = "RPU_color";
+  }
+  else
+  {
+    maxNits = 1000.0;
+    minNits = 0.0001;
+    cllNits = 1000.0;
+    fallNits = 400.0;
+    source = "default";
+  }
+
+  maxNits = std::clamp(maxNits, 100.0, 10000.0);
+  cllNits = std::clamp(cllNits, 1.0, 10000.0);
+  fallNits = std::clamp(fallNits, 1.0, cllNits);
+  const uint16_t maxCll = static_cast<uint16_t>(std::lround(cllNits));
+  const uint16_t maxFall = static_cast<uint16_t>(std::lround(fallNits));
+
+  disp = {};
+  disp.display_primaries[0][0] = av_make_q(708, 1000);
+  disp.display_primaries[0][1] = av_make_q(292, 1000);
+  disp.display_primaries[1][0] = av_make_q(170, 1000);
+  disp.display_primaries[1][1] = av_make_q(797, 1000);
+  disp.display_primaries[2][0] = av_make_q(131, 1000);
+  disp.display_primaries[2][1] = av_make_q(46, 1000);
+  disp.white_point[0] = av_make_q(3127, 10000);
+  disp.white_point[1] = av_make_q(3290, 10000);
+  disp.max_luminance = av_make_q(static_cast<int>(std::lround(maxNits * 100.0)), 100);
+  disp.min_luminance = av_make_q(static_cast<int>(std::lround(minNits * 10000.0)), 10000);
+  disp.has_primaries = 1;
+  disp.has_luminance = 1;
+
+  light = {};
+  light.MaxCLL = maxCll;
+  light.MaxFALL = maxFall;
+}
+#endif
 
 } // namespace
 
@@ -297,6 +409,12 @@ int CDVDVideoCodecDRMPRIME::GetBuffer(struct AVCodecContext* avctx, AVFrame* fra
 
 bool CDVDVideoCodecDRMPRIME::Open(CDVDStreamInfo& hints, CDVDCodecOptions& options)
 {
+  m_dvOutputMode = 0;
+  m_dvSinkGeneration = 0;
+  m_dvFallbackLogged = false;
+  m_nonDvSdrFallback = false;
+  m_nonDvModeResolved = false;
+  m_hdrSdrFallbackLogged = false;
   const AVCodec* pCodec = FindDecoder(hints);
   if (!pCodec)
   {
@@ -381,19 +499,67 @@ bool CDVDVideoCodecDRMPRIME::Open(CDVDStreamInfo& hints, CDVDCodecOptions& optio
     {
       auto winSystem =
           dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbm*>(CServiceBroker::GetWinSystem());
-      auto drm = winSystem ? winSystem->GetDrm() : nullptr;
-      auto crtc = drm ? drm->GetCrtc() : nullptr;
-      if (crtc && crtc->SupportsProperty("DOLBY_VISION_METADATA"))
+      if (winSystem)
       {
-        const char* prev = getenv("HISTB_V4L2REQUEST_MAX_CAPTURE_SIZE");
-        m_hadPrevCaptureSize = (prev != nullptr);
-        if (prev)
-          m_prevCaptureSize = prev;
-        setenv("HISTB_V4L2REQUEST_MAX_CAPTURE_SIZE", "3840x2160", 1);
-        m_dvCaptureSizeOverride = true;
+        const auto mode = winSystem->GetDvOutputMode(true);
+        m_dvOutputMode = static_cast<int>(mode);
+        m_dvSinkGeneration = winSystem->GetDvSinkGeneration();
         CLog::Log(LOGINFO,
-                  "CDVDVideoCodecDRMPRIME::{} - forcing linear NV15 capture for HiSTB Dolby Vision",
-                  __FUNCTION__);
+                  "CDVDVideoCodecDRMPRIME::{} - DV output mode={} sinkVSVDB={} dvProfile={}",
+                  __FUNCTION__, DvModeName(mode), winSystem->SupportsDolbyVisionSink(),
+                  static_cast<int>(hints.dovi.dv_profile));
+        // TV-Led tunnel and software HDR10/SDR fallback both need the linear
+        // NV15 capture; only a disabled/unrelated path skips it. The CRTC
+        // property check belongs to the TV_TUNNEL decision inside
+        // GetDvOutputMode(), not to the capture format choice.
+        if (mode != KODI::WINDOWING::GBM::DvOutputMode::NORMAL)
+        {
+          const char* prev = getenv("HISTB_V4L2REQUEST_MAX_CAPTURE_SIZE");
+          m_hadPrevCaptureSize = (prev != nullptr);
+          if (prev)
+            m_prevCaptureSize = prev;
+          setenv("HISTB_V4L2REQUEST_MAX_CAPTURE_SIZE", "3840x2160", 1);
+          m_dvCaptureSizeOverride = true;
+          CLog::Log(
+              LOGINFO,
+              "CDVDVideoCodecDRMPRIME::{} - forcing linear NV15 capture for DV mode={}",
+              __FUNCTION__, DvModeName(mode));
+        }
+      }
+    }
+    // Non-DV HDR10/HLG on an SDR sink: force linear NV15/P010 capture so the
+    // bridge can software tone-map it. Normal HDR sinks keep their native path.
+    if (hints.codec == AV_CODEC_ID_HEVC && hints.dovi.dv_profile == 0 &&
+        (hints.hdrType == StreamHdrType::HDR_TYPE_HDR10 ||
+         hints.hdrType == StreamHdrType::HDR_TYPE_HDR10PLUS ||
+         hints.hdrType == StreamHdrType::HDR_TYPE_HLG))
+    {
+      auto winSystem =
+          dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbm*>(CServiceBroker::GetWinSystem());
+      if (winSystem)
+      {
+        const auto mode = winSystem->GetDvOutputMode(true);
+        m_dvSinkGeneration = winSystem->GetDvSinkGeneration();
+        m_nonDvModeResolved = true;
+        m_nonDvSdrFallback = (mode == KODI::WINDOWING::GBM::DvOutputMode::SDR_FALLBACK);
+        CLog::Log(LOGINFO,
+                  "CDVDVideoCodecDRMPRIME::{} - non-DV HDR source output mode={} sinkVSVDB={} "
+                  "hdrType={} sdrFallback={}",
+                  __FUNCTION__, DvModeName(mode), winSystem->SupportsDolbyVisionSink(),
+                  static_cast<int>(hints.hdrType), m_nonDvSdrFallback);
+        if (m_nonDvSdrFallback)
+        {
+          const char* prev = getenv("HISTB_V4L2REQUEST_MAX_CAPTURE_SIZE");
+          m_hadPrevCaptureSize = (prev != nullptr);
+          if (prev)
+            m_prevCaptureSize = prev;
+          setenv("HISTB_V4L2REQUEST_MAX_CAPTURE_SIZE", "3840x2160", 1);
+          m_dvCaptureSizeOverride = true;
+          CLog::Log(LOGINFO,
+                    "CDVDVideoCodecDRMPRIME::{} - forcing linear NV15/P010 capture for non-DV "
+                    "HDR10/HLG -> SDR fallback",
+                    __FUNCTION__);
+        }
       }
     }
 #endif
@@ -604,9 +770,24 @@ void CDVDVideoCodecDRMPRIME::SetPictureParams(VideoPicture* pVideoPicture)
 
   pVideoPicture->hdrType = m_hints.hdrType;
   pVideoPicture->hdrTypeAlt = StreamHdrType::HDR_TYPE_NONE;
+  pVideoPicture->hdrToSdrFallback = false;
+  pVideoPicture->hdrToSdrHlg = false;
 
-  if (av_frame_get_side_data(m_pFrame, AV_FRAME_DATA_DOVI_METADATA) != nullptr)
+  const AVFrameSideData* doviSd =
+      av_frame_get_side_data(m_pFrame, AV_FRAME_DATA_DOVI_METADATA);
+  const AVDOVIMetadata* dovi =
+      (doviSd && doviSd->data) ? reinterpret_cast<const AVDOVIMetadata*>(doviSd->data) : nullptr;
+  if (doviSd)
     pVideoPicture->hdrType = StreamHdrType::HDR_TYPE_DOLBYVISION;
+
+  // Classify the source before any sink-specific hdrType rewrite below. The bridge
+  // uses this to route the stream once per Configure(), so non-DV frames never pay
+  // for DV probing.
+  if (pVideoPicture->hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION ||
+      m_hints.dovi.dv_profile != 0)
+    pVideoPicture->dvSource = ClassifyDvSource(dovi, m_hints.dovi.dv_profile);
+  else
+    pVideoPicture->dvSource = DvSourceType::NONE;
 
   if (pVideoPicture->hdrType == StreamHdrType::HDR_TYPE_HDR10 ||
       pVideoPicture->hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION)
@@ -646,6 +827,159 @@ void CDVDVideoCodecDRMPRIME::SetPictureParams(VideoPicture* pVideoPicture)
     pVideoPicture->lightMetadata = *m_hints.contentLightMetadata.get();
     pVideoPicture->hasLightMetadata = true;
   }
+
+#if defined(HAVE_GBM)
+  // Non-DV HDR10/HLG -> SDR on an SDR sink: rewrite the picture to SDR/BT.709 so
+  // SetHDR/SetColorimetry and the plane properties describe the NV12 frame the
+  // bridge will produce, while keeping the source HDR metadata for tone mapping.
+  if (pVideoPicture->dvSource == DvSourceType::NONE && m_nonDvModeResolved)
+  {
+    const bool isHdrSource =
+        pVideoPicture->colorBits >= 10 &&
+        (pVideoPicture->hdrType == StreamHdrType::HDR_TYPE_HDR10 ||
+         pVideoPicture->hdrType == StreamHdrType::HDR_TYPE_HDR10PLUS ||
+         pVideoPicture->hdrType == StreamHdrType::HDR_TYPE_HLG);
+    if (isHdrSource)
+    {
+      if (auto* winSystem =
+              dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbm*>(CServiceBroker::GetWinSystem()))
+      {
+        const uint32_t sinkGeneration = winSystem->GetDvSinkGeneration();
+        if (sinkGeneration != m_dvSinkGeneration)
+        {
+          m_dvSinkGeneration = sinkGeneration;
+          const bool fallback =
+              winSystem->GetDvOutputMode(false) ==
+              KODI::WINDOWING::GBM::DvOutputMode::SDR_FALLBACK;
+          if (fallback != m_nonDvSdrFallback)
+          {
+            CLog::Log(LOGINFO,
+                      "CDVDVideoCodecDRMPRIME::{} - non-DV HDR SDR fallback changed on sink "
+                      "update: {}",
+                      __FUNCTION__, fallback ? "on" : "off");
+            m_nonDvSdrFallback = fallback;
+          }
+        }
+      }
+      if (m_nonDvSdrFallback)
+      {
+        const auto sourceHdr = pVideoPicture->hdrType;
+        pVideoPicture->hdrToSdrFallback = true;
+        pVideoPicture->hdrToSdrHlg =
+            sourceHdr == StreamHdrType::HDR_TYPE_HLG ||
+            pVideoPicture->color_transfer == AVCOL_TRC_ARIB_STD_B67;
+        pVideoPicture->hdrType = StreamHdrType::HDR_TYPE_NONE;
+        pVideoPicture->hdrTypeAlt = StreamHdrType::HDR_TYPE_NONE;
+        pVideoPicture->color_transfer = AVCOL_TRC_BT709;
+        pVideoPicture->color_primaries = AVCOL_PRI_BT709;
+        pVideoPicture->color_space = AVCOL_SPC_BT709;
+        pVideoPicture->color_range = false;
+        pVideoPicture->colorBits = 8;
+        if (!m_hdrSdrFallbackLogged)
+        {
+          CLog::Log(LOGINFO,
+                    "CDVDVideoCodecDRMPRIME::{} - non-DV HDR->SDR fallback mode=SDR_FALLBACK "
+                    "sourceHdr={} hlg={}",
+                    __FUNCTION__, static_cast<int>(sourceHdr), pVideoPicture->hdrToSdrHlg);
+          m_hdrSdrFallbackLogged = true;
+        }
+      }
+    }
+  }
+
+  // CoreELEC re-evaluates its DV output mode when the sink changes. Track the
+  // WinSystem EDID generation (bumped by SetHDR/SetColorimetry on HPD) and
+  // refresh the cached routing for DV streams only; non-DV frames never pay
+  // for this check beyond the dvSource enum comparison.
+  if (pVideoPicture->dvSource != DvSourceType::NONE)
+  {
+    if (auto* winSystem =
+            dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbm*>(CServiceBroker::GetWinSystem()))
+    {
+      const uint32_t sinkGeneration = winSystem->GetDvSinkGeneration();
+      if (sinkGeneration != m_dvSinkGeneration)
+      {
+        m_dvSinkGeneration = sinkGeneration;
+        const auto refreshed = winSystem->GetDvOutputMode(false);
+        if (static_cast<int>(refreshed) != m_dvOutputMode)
+        {
+          m_dvOutputMode = static_cast<int>(refreshed);
+          CLog::Log(LOGINFO,
+                    "CDVDVideoCodecDRMPRIME::{} - DV output mode changed on sink update mode={} "
+                    "sinkVSVDB={}",
+                    __FUNCTION__, DvModeName(refreshed), winSystem->SupportsDolbyVisionSink());
+        }
+      }
+    }
+  }
+
+  if (pVideoPicture->hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION)
+  {
+    const auto mode = static_cast<KODI::WINDOWING::GBM::DvOutputMode>(m_dvOutputMode);
+    if (mode == KODI::WINDOWING::GBM::DvOutputMode::HDR10_FALLBACK ||
+        mode == KODI::WINDOWING::GBM::DvOutputMode::SDR_FALLBACK)
+    {
+      const bool isP5 =
+          ClassifyDvSource(dovi, m_hints.dovi.dv_profile) == DvSourceType::IPT;
+      const char* metaSource = "container";
+      if (mode == KODI::WINDOWING::GBM::DvOutputMode::HDR10_FALLBACK)
+      {
+        pVideoPicture->hdrType = StreamHdrType::HDR_TYPE_HDR10;
+        pVideoPicture->hdrTypeAlt = StreamHdrType::HDR_TYPE_NONE;
+        // P5 has no HDR10 base layer, so its transfer is always PQ; for P8/P7
+        // keep a container signalled HLG/PQ, defaulting unspecified to PQ.
+        if (isP5 || pVideoPicture->color_transfer == AVCOL_TRC_UNSPECIFIED)
+          pVideoPicture->color_transfer = AVCOL_TRC_SMPTE2084;
+        pVideoPicture->color_primaries = AVCOL_PRI_BT2020;
+        pVideoPicture->color_space = AVCOL_SPC_BT2020_NCL;
+        pVideoPicture->color_range = false;
+        pVideoPicture->colorBits = 10;
+        if ((!pVideoPicture->hasDisplayMetadata || !pVideoPicture->hasLightMetadata) && dovi)
+        {
+          AVMasteringDisplayMetadata disp = {};
+          AVContentLightMetadata light = {};
+          FillDvHdr10Metadata(dovi, disp, light, metaSource);
+          if (!pVideoPicture->hasDisplayMetadata)
+          {
+            pVideoPicture->displayMetadata = disp;
+            pVideoPicture->hasDisplayMetadata = true;
+          }
+          if (!pVideoPicture->hasLightMetadata)
+          {
+            pVideoPicture->lightMetadata = light;
+            pVideoPicture->hasLightMetadata = true;
+          }
+        }
+        else if (pVideoPicture->hasDisplayMetadata && pVideoPicture->hasLightMetadata)
+          metaSource = "container";
+        else
+          metaSource = "none";
+      }
+      else
+      {
+        pVideoPicture->hdrType = StreamHdrType::HDR_TYPE_NONE;
+        pVideoPicture->hdrTypeAlt = StreamHdrType::HDR_TYPE_NONE;
+        pVideoPicture->color_transfer = AVCOL_TRC_BT709;
+        pVideoPicture->color_primaries = AVCOL_PRI_BT709;
+        pVideoPicture->color_space = AVCOL_SPC_BT709;
+        pVideoPicture->color_range = false;
+        pVideoPicture->colorBits = 8;
+        pVideoPicture->hasDisplayMetadata = false;
+        pVideoPicture->hasLightMetadata = false;
+        metaSource = "none";
+      }
+
+      if (!m_dvFallbackLogged)
+      {
+        CLog::Log(LOGINFO,
+                  "CDVDVideoCodecDRMPRIME::{} - DV fallback mode={} profile={} P5={} metadata={}",
+                  __FUNCTION__, DvModeName(mode),
+                  static_cast<int>(m_hints.dovi.dv_profile), isP5, metaSource);
+        m_dvFallbackLogged = true;
+      }
+    }
+  }
+#endif
 
   pVideoPicture->iRepeatPicture = 0;
   pVideoPicture->iFlags = 0;

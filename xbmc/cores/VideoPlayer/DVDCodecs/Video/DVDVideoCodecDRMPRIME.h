@@ -53,4 +53,10 @@ protected:
   bool m_dvCaptureSizeOverride = false;
   bool m_hadPrevCaptureSize = false;
   std::string m_prevCaptureSize;
+  int m_dvOutputMode = 0; // KODI::WINDOWING::GBM::DvOutputMode
+  uint32_t m_dvSinkGeneration = 0;
+  bool m_dvFallbackLogged = false;
+  bool m_nonDvSdrFallback = false;
+  bool m_nonDvModeResolved = false;
+  bool m_hdrSdrFallbackLogged = false;
 };

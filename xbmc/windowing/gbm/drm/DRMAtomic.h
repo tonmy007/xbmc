@@ -54,6 +54,8 @@ public:
 
   using DvGuiCallback = std::function<void(struct gbm_bo* bo, bool rendered)>;
   void SetDvTunnelActive(bool active) { m_dvTunnelActive.store(active, std::memory_order_release); }
+  void SetHdrActive(bool active) { m_hdrActive.store(active, std::memory_order_release); }
+  bool IsHdrActive() const { return m_hdrActive.load(std::memory_order_acquire); }
   bool IsDvTunnelActive() const { return m_dvTunnelActive.load(std::memory_order_acquire); }
   void SetDvTunnelFb(uint32_t fbId) { m_dvTunnelFbId.store(fbId, std::memory_order_release); }
   uint32_t GetDvTunnelFb() const { return m_dvTunnelFbId.load(std::memory_order_acquire); }
@@ -73,6 +75,7 @@ private:
   bool m_need_modeset{true};
   bool m_active = true;
   std::atomic<bool> m_dvTunnelActive{false};
+  std::atomic<bool> m_hdrActive{false};
   std::atomic<uint32_t> m_dvTunnelFbId{0};
   CCriticalSection m_dvCbLock;
   DvGuiCallback m_dvGuiCallback;

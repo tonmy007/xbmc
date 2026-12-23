@@ -211,6 +211,55 @@ const std::string CWinSystemGbm::GetName()
   return name;
 }
 
+void CWinSystemGbm::RefreshDisplayInfo()
+{
+  CDRMConnector* connector = m_DRM ? m_DRM->GetConnector() : nullptr;
+  if (!connector)
+    return;
+
+  std::vector<uint8_t> edid = connector->GetEDID();
+  if (edid.empty() || edid == m_rawEdid)
+    return;
+
+  m_rawEdid = std::move(edid);
+  m_info = UTILS::CDisplayInfo::Create(m_rawEdid);
+  m_sinkSupportsDv = m_info && m_info->SupportsDolbyVision();
+  ++m_dvSinkGeneration;
+  CLog::Log(LOGINFO, "CWinSystemGbm::{} - sink Dolby Vision (VSVDB) support: {}", __FUNCTION__,
+            m_sinkSupportsDv);
+}
+
+DvOutputMode CWinSystemGbm::GetDvOutputMode(bool refresh)
+{
+  if (refresh)
+    RefreshDisplayInfo();
+
+  if (getenv("KODI_DISABLE_HISTB_DV") != nullptr)
+    return DvOutputMode::NORMAL;
+
+  if (const char* fallback = getenv("KODI_HISTB_DV_FALLBACK"))
+  {
+    if (strcmp(fallback, "hdr10") == 0)
+      return DvOutputMode::HDR10_FALLBACK;
+    if (strcmp(fallback, "sdr") == 0)
+      return DvOutputMode::SDR_FALLBACK;
+    if (strcmp(fallback, "off") == 0)
+      return DvOutputMode::NORMAL;
+  }
+
+  auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
+  auto* crtc = drm ? drm->GetCrtc() : nullptr;
+  const bool dvProp = crtc && crtc->SupportsProperty("DOLBY_VISION_METADATA");
+  if (dvProp && m_sinkSupportsDv)
+    return DvOutputMode::TV_TUNNEL;
+
+  if (m_info && m_info->SupportsHDRStaticMetadataType1() &&
+      m_info->SupportsEOTF(UTILS::Eotf::PQ))
+    return DvOutputMode::HDR10_FALLBACK;
+
+  return DvOutputMode::SDR_FALLBACK;
+}
+
 bool CWinSystemGbm::InitWindowSystem()
 {
   const char* x11 = getenv("DISPLAY");
@@ -255,15 +304,7 @@ bool CWinSystemGbm::InitWindowSystem()
     }
   }
 
-  CDRMConnector* connector = m_DRM->GetConnector();
-  if (connector)
-  {
-    std::vector<uint8_t> edid = connector->GetEDID();
-    if (!edid.empty())
-    {
-      m_info = UTILS::CDisplayInfo::Create(edid);
-    }
-  }
+  RefreshDisplayInfo();
 
   if (!m_GBM->CreateDevice(m_DRM->GetFileDescriptor()))
   {
@@ -752,11 +793,12 @@ void CWinSystemGbm::SetColorimetry(const VideoPicture* videoPicture)
   // (BT.2020_RGB, DCI-P3_RGB). BT.709 RGB and BT.601 RGB are signaled via
   // "Default", with the sink inferring primaries from the transmitted mode
   // (HD resolution -> BT.709, SD resolution -> BT.601).
+  RefreshDisplayInfo();
   KODI::UTILS::Colorimetry scanoutColorimetry;
   auto* crtc = drm->GetCrtc();
   const bool histbDv = videoPicture && videoPicture->hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION &&
                        crtc && crtc->SupportsProperty("DOLBY_VISION_METADATA") &&
-                       getenv("KODI_DISABLE_HISTB_DV") == nullptr;
+                       GetDvOutputMode(false) == DvOutputMode::TV_TUNNEL;
   if (histbDv)
   {
     scanoutColorimetry = KODI::UTILS::Colorimetry::DEFAULT;
@@ -846,6 +888,8 @@ void CWinSystemGbm::ResetContentType()
 
 bool CWinSystemGbm::SetHDR(const VideoPicture* videoPicture)
 {
+  RefreshDisplayInfo();
+
   auto settingsComponent = CServiceBroker::GetSettingsComponent();
   if (!settingsComponent)
     return false;
@@ -865,12 +909,32 @@ bool CWinSystemGbm::SetHDR(const VideoPicture* videoPicture)
   if (!connector)
     return false;
 
+  drm->SetHdrActive(false);
+
   auto* crtc = drm->GetCrtc();
-  const bool histbDvCap =
-      crtc && crtc->SupportsProperty("DOLBY_VISION_METADATA") &&
-      getenv("KODI_DISABLE_HISTB_DV") == nullptr;
+  const DvOutputMode dvMode = GetDvOutputMode(false);
+  const bool sinkDv = dvMode == DvOutputMode::TV_TUNNEL;
+  const bool histbDvCap = sinkDv && crtc && crtc->SupportsProperty("DOLBY_VISION_METADATA");
   const bool wantDv =
       videoPicture && videoPicture->hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION && histbDvCap;
+  if (videoPicture && videoPicture->hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION && !wantDv &&
+      dvMode != DvOutputMode::TV_TUNNEL)
+  {
+    static int loggedMode = -1;
+    if (loggedMode != static_cast<int>(dvMode))
+    {
+      CLog::Log(LOGINFO,
+                "CWinSystemGbm::SetHDR - DV output mode={} (sinkVSVDB={} HDR10cap={}) fallback={}",
+                dvMode == DvOutputMode::HDR10_FALLBACK ? "HDR10_FALLBACK"
+                : dvMode == DvOutputMode::SDR_FALLBACK ? "SDR_FALLBACK"
+                : dvMode == DvOutputMode::TV_TUNNEL ? "TV_TUNNEL" : "NORMAL",
+                m_sinkSupportsDv,
+                m_info && m_info->SupportsHDRStaticMetadataType1() &&
+                    m_info->SupportsEOTF(UTILS::Eotf::PQ),
+                getenv("KODI_HISTB_DV_FALLBACK") ? getenv("KODI_HISTB_DV_FALLBACK") : "auto");
+      loggedMode = static_cast<int>(dvMode);
+    }
+  }
 
   if (wantDv)
   {
@@ -959,10 +1023,12 @@ bool CWinSystemGbm::SetHDR(const VideoPicture* videoPicture)
         CLog::LogF(LOGERROR, "failed to create the HDR_OUTPUT_METADATA blob");
     }
 
+    bool hdrQueued = false;
     if (m_hdrBlob)
-      drm->AddBlobProperty(connector, "HDR_OUTPUT_METADATA", m_hdrBlob);
+      hdrQueued = drm->AddBlobProperty(connector, "HDR_OUTPUT_METADATA", m_hdrBlob);
     else
       drm->AddProperty(connector, "HDR_OUTPUT_METADATA", 0);
+    drm->SetHdrActive(hdrQueued);
     drm->SetActive(true);
   }
 
@@ -1055,6 +1121,9 @@ CHDRCapabilities CWinSystemGbm::GetDisplayHDRCapabilities() const
 
   if (m_info->SupportsEOTF(UTILS::Eotf::HLG))
     caps.SetHLG();
+
+  if (m_sinkSupportsDv)
+    caps.SetDolbyVision();
 
   caps.SetMaxLuminance(m_info->GetMaxLuminance());
 

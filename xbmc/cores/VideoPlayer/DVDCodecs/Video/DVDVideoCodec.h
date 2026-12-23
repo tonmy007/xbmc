@@ -9,6 +9,7 @@
 #pragma once
 
 #include "DVDResource.h"
+#include "DvSource.h"
 #include "cores/VideoPlayer/Buffers/VideoBuffer.h"
 #include "cores/VideoPlayer/Interface/DemuxPacket.h"
 #include "cores/VideoPlayer/Process/ProcessInfo.h"
@@ -101,6 +102,11 @@ public:
 
   StreamHdrType hdrType;
   StreamHdrType hdrTypeAlt;
+  //! Original source DV kind; retained when hdrType is rewritten for HDR10/SDR output.
+  DvSourceType dvSource = DvSourceType::NONE;
+  //! Non-DV HDR10/HLG source rewritten to SDR for an SDR sink (bridge tone-maps it).
+  bool hdrToSdrFallback = false;
+  bool hdrToSdrHlg = false;
   std::string strDVELType;
   std::shared_ptr<const DoviRpu> doviRpu;
 

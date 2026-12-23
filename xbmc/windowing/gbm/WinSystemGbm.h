@@ -24,6 +24,7 @@
 #include <memory>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include <gbm.h>
 
@@ -39,6 +40,14 @@ namespace WINDOWING
 {
 namespace GBM
 {
+
+enum class DvOutputMode
+{
+  NORMAL,        //!< not a DV source, or DV support explicitly disabled
+  TV_TUNNEL,     //!< sink advertises Dolby VSVDB: TV-Led tunnel (existing path)
+  HDR10_FALLBACK,//!< sink has no VSVDB but HDR10: DV->HDR10 fallback
+  SDR_FALLBACK,  //!< sink has neither DV nor HDR10: DV->SDR fallback
+};
 
 enum class ColorRange
 {
@@ -86,6 +95,14 @@ public:
   bool IsHDRDisplay() override;
   CHDRCapabilities GetDisplayHDRCapabilities() const override;
 
+  //! True when the current sink's EDID advertises Dolby VSVDB (TV-Led capable)
+  bool SupportsDolbyVisionSink() const { return m_sinkSupportsDv; }
+  //! Increments whenever the connector EDID (sink capabilities) changes.
+  uint32_t GetDvSinkGeneration() const { return m_dvSinkGeneration; }
+
+  //! Single source of truth for DV output routing. refresh=true re-reads EDID.
+  DvOutputMode GetDvOutputMode(bool refresh = false);
+
   // holding the returned reference defers video plane teardown until it is released
   std::shared_ptr<CVideoLayerBridge> GetVideoLayerBridge() const { return m_videoLayerBridge; }
   void RegisterVideoLayerBridge(std::shared_ptr<CVideoLayerBridge> bridge)
@@ -116,6 +133,7 @@ protected:
   std::unique_ptr<CLibInputHandler> m_libinput;
 
 private:
+  void RefreshDisplayInfo();
   void UpdateContentType();
   void ResetContentType();
   static void ApplyLimitGuiSize(void* userptr);
@@ -152,6 +170,9 @@ private:
   int m_contentTypeAttempts = 0;
 
   std::unique_ptr<UTILS::CDisplayInfo> m_info;
+  std::vector<uint8_t> m_rawEdid;
+  bool m_sinkSupportsDv = false;
+  uint32_t m_dvSinkGeneration{0};
 };
 
 } // namespace GBM

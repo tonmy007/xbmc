@@ -95,6 +95,10 @@ void CDRMAtomic::DrmAtomicCommit(int fb_id, int flags, bool rendered, bool video
   // Pick whichever is live.
   CDRMPlane* outputPlane = m_gui_plane ? m_gui_plane : m_video_plane;
   const uint32_t dvFbId = m_dvTunnelFbId.load(std::memory_order_acquire);
+  // histb-vdp programs the HDR BT.2020/PQ CSC on the video plane only and
+  // rejects any atomic commit that also has a graphics plane attached.
+  // Hide the GUI plane while HDR_OUTPUT_METADATA is active.
+  const bool hdrVideoOnly = IsHdrActive() && m_gui_plane && m_video_plane;
 
   if (dvFbId != 0 && m_gui_plane && m_mode)
   {
@@ -113,6 +117,11 @@ void CDRMAtomic::DrmAtomicCommit(int fb_id, int flags, bool rendered, bool video
       AddProperty(m_video_plane, "FB_ID", 0);
       AddProperty(m_video_plane, "CRTC_ID", 0);
     }
+  }
+  else if (hdrVideoOnly)
+  {
+    AddProperty(m_gui_plane, "FB_ID", 0);
+    AddProperty(m_gui_plane, "CRTC_ID", 0);
   }
   else if (rendered)
   {

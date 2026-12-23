@@ -54,6 +54,9 @@ void VideoPicture::Reset()
   pict_type = 0;
 
   hdrType = StreamHdrType::HDR_TYPE_NONE;
+  dvSource = DvSourceType::NONE;
+  hdrToSdrFallback = false;
+  hdrToSdrHlg = false;
   doviRpu.reset();
 
   hasDisplayMetadata = false;
@@ -125,7 +128,8 @@ bool VideoPicture::IsSameParamsExceptSize(const VideoPicture& pic, bool liveHDRM
 {
   return this->stereoMode == pic.stereoMode && this->color_primaries == pic.color_primaries &&
          this->color_transfer == pic.color_transfer && this->hdrType == pic.hdrType &&
-         CompareDisplayMetadata(pic, liveHDRMetadata);
+         this->dvSource == pic.dvSource && this->hdrToSdrFallback == pic.hdrToSdrFallback &&
+         this->hdrToSdrHlg == pic.hdrToSdrHlg && CompareDisplayMetadata(pic, liveHDRMetadata);
 }
 
 bool VideoPicture::CompareLightMetadata(const VideoPicture& pic) const

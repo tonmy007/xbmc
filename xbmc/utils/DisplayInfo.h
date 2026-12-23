@@ -63,6 +63,8 @@ public:
 
   bool SupportsHDRStaticMetadataType1() const;
 
+  bool SupportsDolbyVision() const;
+
   bool SupportsEOTF(Eotf eotf) const;
 
   bool SupportsColorimetry(Colorimetry colorimetry) const;
@@ -76,6 +78,7 @@ private:
 
   bool IsValid() const;
   void Parse();
+  void ParseDolbyVision();
   void LogInfo() const;
 
   struct DiInfoDeleter
@@ -90,6 +93,9 @@ private:
 
   const di_cta_colorimetry_block* m_colorimetry = nullptr;
   const di_cta_hdr_static_metadata_block* m_hdr_static_metadata = nullptr;
+
+  std::vector<uint8_t> m_edid;
+  bool m_dolbyVision = false;
 };
 
 } // namespace UTILS

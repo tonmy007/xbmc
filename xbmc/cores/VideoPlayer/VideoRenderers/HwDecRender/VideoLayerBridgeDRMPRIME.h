@@ -57,10 +57,29 @@ private:
   void OnDvGuiFrame(struct gbm_bo* bo, bool rendered);
   void DestroyDvTunnel();
 
+  struct DvFallbackState;
+  enum class DvFallbackPath : uint8_t
+  {
+    NONE,         //!< normal plane path (non-DV, TV-Led tunnel, or P7/P8 HDR10 base layer)
+    HDR10,        //!< P5 IPT -> HDR10 (NV15)
+    SDR,          //!< DV -> SDR tone map (NV12)
+    HDR10_TO_SDR, //!< non-DV HDR10/HLG -> SDR tone map (NV12)
+  };
+  bool RenderDvFallbackFrame(CVideoBufferDRMPRIME* buffer,
+                             uint32_t& fbId,
+                             uint32_t& fbWidth,
+                             uint32_t& fbHeight);
+  void DestroyDvFallback();
+  void ApplyVideoPlaneFb(uint32_t fbId, uint32_t width, uint32_t height, const CRect& destRect);
+  DvFallbackPath m_dvFallbackPath{DvFallbackPath::NONE};
+  uint32_t m_dvFallbackFbId{0};
+  bool m_dvFallbackReleasePending{false};
+
   DRMPRIME::CDmaBufIdentityCache m_fbCache{MAX_FB_CACHE, "bridge-fb"};
   CVideoBufferDRMPRIME* m_buffer = nullptr;
   CVideoBufferDRMPRIME* m_prev_buffer = nullptr;
   uint32_t m_fb_id{0};
   uint32_t m_prev_fb_id{0};
   std::unique_ptr<DvTunnelState> m_dvTunnel;
+  std::unique_ptr<DvFallbackState> m_dvFallback;
 };

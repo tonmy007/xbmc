@@ -8,6 +8,8 @@
 
 #include "DisplayInfo.h"
 
+#include <algorithm>
+
 #include "utils/StringUtils.h"
 #include "utils/log.h"
 
@@ -39,7 +41,7 @@ std::unique_ptr<CDisplayInfo> CDisplayInfo::Create(const std::vector<uint8_t>& e
   return info;
 }
 
-CDisplayInfo::CDisplayInfo(const std::vector<uint8_t>& edid)
+CDisplayInfo::CDisplayInfo(const std::vector<uint8_t>& edid) : m_edid(edid)
 {
   m_info.reset(di_info_parse_edid(edid.data(), edid.size()));
 }
@@ -81,6 +83,8 @@ void CDisplayInfo::Parse()
   str = di_info_get_model(m_info.get());
   m_model = str ? str : "unknown";
   free(str);
+
+  ParseDolbyVision();
 
   const di_edid* edid = di_info_get_edid(m_info.get());
 
@@ -128,9 +132,49 @@ void CDisplayInfo::Parse()
   }
 }
 
+void CDisplayInfo::ParseDolbyVision()
+{
+  m_dolbyVision = false;
+  if (m_edid.size() < 128 || m_edid[126] == 0)
+    return;
+
+  const size_t numExt = m_edid.size() / 128 - 1;
+  const size_t extCount = std::min<size_t>(m_edid[126], numExt);
+  for (size_t i = 0; i < extCount; ++i)
+  {
+    const size_t off = 128 * (i + 1);
+    if (m_edid[off] != 0x02) // CTA-861 extension
+      continue;
+
+    const size_t dtdOffset = std::min<size_t>(m_edid[off + 2], 127);
+    size_t pos = 4;
+    while (pos < dtdOffset)
+    {
+      const uint8_t header = m_edid[off + pos];
+      const size_t tag = header >> 5;
+      const size_t len = header & 0x1f;
+      if (pos + 1 + len > 128)
+        break;
+
+      // Extended tag 0x01 = Vendor-Specific Video Data Block; payload bytes
+      // 1..3 hold the IEEE OUI little-endian. 46 D0 00 is Dolby's OUI and its
+      // VSVDB is what tells a TV can decode a TV-Led Dolby Vision stream.
+      if (tag == 7 && len >= 4 && m_edid[off + pos + 1] == 0x01 &&
+          m_edid[off + pos + 2] == 0x46 && m_edid[off + pos + 3] == 0xD0 &&
+          m_edid[off + pos + 4] == 0x00)
+      {
+        m_dolbyVision = true;
+      }
+
+      pos += 1 + len;
+    }
+  }
+}
+
 void CDisplayInfo::LogInfo() const
 {
   CLog::Log(LOGINFO, "[display-info] make: '{}' model: '{}'", m_make, m_model);
+  CLog::Log(LOGINFO, "[display-info] supports dolby vision (VSVDB): {}", m_dolbyVision);
 
   if (m_hdr_static_metadata)
   {
@@ -173,6 +217,11 @@ bool CDisplayInfo::SupportsHDRStaticMetadataType1() const
     return false;
 
   return m_hdr_static_metadata->descriptors->type1;
+}
+
+bool CDisplayInfo::SupportsDolbyVision() const
+{
+  return m_dolbyVision;
 }
 
 float CDisplayInfo::GetMaxLuminance() const

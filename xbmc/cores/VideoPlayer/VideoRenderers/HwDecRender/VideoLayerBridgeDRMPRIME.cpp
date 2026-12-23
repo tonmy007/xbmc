@@ -10,8 +10,10 @@
 
 #include "ServiceBroker.h"
 #include "cores/VideoPlayer/Buffers/VideoBufferDRMPRIME.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/DvSource.h"
 #include "utils/log.h"
 #include "windowing/WinSystem.h"
+#include "windowing/gbm/WinSystemGbm.h"
 #include "windowing/gbm/drm/DRMAtomic.h"
 
 #include <algorithm>
@@ -44,6 +46,7 @@
 extern "C"
 {
 #include <libavutil/dovi_meta.h>
+#include <libavutil/rational.h>
 }
 
 using namespace KODI::WINDOWING::GBM;
@@ -54,6 +57,15 @@ namespace
 
 constexpr int DV_NUM_BUFS = 3;
 constexpr int DV_NUM_WORKERS = 4;
+
+bool HistbHdrHwEnabled()
+{
+  static const bool enabled = [] {
+    const char* env = std::getenv("KODI_HISTB_HDR_HW");
+    return env && std::atoi(env) != 0;
+  }();
+  return enabled;
+}
 
 uint32_t Mpeg2Crc32(const uint8_t* data, size_t len)
 {
@@ -397,6 +409,904 @@ inline uint32_t ReadNv15Sample(const uint8_t* row, uint32_t x)
   const uint8_t* p = row + g * 5u + k;
   const uint32_t w = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8);
   return (w >> (k * 2u)) & 0x3FFu;
+}
+
+inline uint32_t ReadSourceSample(const uint8_t* row, uint32_t x, bool p010)
+{
+  if (!p010)
+    return ReadNv15Sample(row, x);
+  const uint8_t* p = row + static_cast<size_t>(x) * 2u;
+  const uint32_t v = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8);
+  return (v >> 6) & 0x3FFu;
+}
+
+inline void StoreNv15Group(uint8_t* p, uint32_t s0, uint32_t s1, uint32_t s2, uint32_t s3)
+{
+  const uint64_t v = (static_cast<uint64_t>(s0 & 0x3FFu)) |
+                     (static_cast<uint64_t>(s1 & 0x3FFu) << 10) |
+                     (static_cast<uint64_t>(s2 & 0x3FFu) << 20) |
+                     (static_cast<uint64_t>(s3 & 0x3FFu) << 30);
+  p[0] = static_cast<uint8_t>(v);
+  p[1] = static_cast<uint8_t>(v >> 8);
+  p[2] = static_cast<uint8_t>(v >> 16);
+  p[3] = static_cast<uint8_t>(v >> 24);
+  p[4] = static_cast<uint8_t>(v >> 32);
+}
+
+inline float HableCurve(float x)
+{
+  constexpr float A = 0.15f;
+  constexpr float B = 0.5f;
+  constexpr float C = 0.1f;
+  constexpr float D = 0.2f;
+  constexpr float E = 0.02f;
+  constexpr float F = 0.3f;
+  return ((x * (A * x + C * B) + D * E) / (x * (A * x + B) + D * F)) - E / F;
+}
+
+inline float PqEotfNorm(float e)
+{
+  constexpr float m1 = 2610.0f / 16384.0f;
+  constexpr float m2 = 2523.0f / 32.0f;
+  constexpr float c1 = 3424.0f / 4096.0f;
+  constexpr float c2 = 2413.0f / 4096.0f * 32.0f;
+  constexpr float c3 = 2392.0f / 4096.0f * 32.0f;
+  e = std::clamp(e, 0.0f, 1.0f);
+  const float y = std::pow(e, 1.0f / m2);
+  const float num = std::max(0.0f, y - c1);
+  const float den = std::max(1e-6f, c2 - c3 * y);
+  return std::pow(num / den, 1.0f / m1);
+}
+
+inline float PqOetfNorm(float lin)
+{
+  constexpr float m1 = 2610.0f / 16384.0f;
+  constexpr float m2 = 2523.0f / 32.0f;
+  constexpr float c1 = 3424.0f / 4096.0f;
+  constexpr float c2 = 2413.0f / 4096.0f * 32.0f;
+  constexpr float c3 = 2392.0f / 4096.0f * 32.0f;
+  lin = std::clamp(lin, 0.0f, 1.0f);
+  const float lm1 = std::pow(lin, m1);
+  return std::pow((c1 + c2 * lm1) / (1.0f + c3 * lm1), m2);
+}
+
+// FFmpeg dovi_meta.h: the output of rgb_to_lms_matrix feeds a BT.2020
+// LMS->RGB matrix based on Hunt-Pointer-Estevez without crosstalk. This is
+// the exact inverse of the BT.2100 RGB->LMS matrix
+// [1688 2146 262; 683 2951 462; 99 309 3688] / 4096.
+constexpr float kLmsToRgb[9] = {
+    3.436606694333f, -2.506452118656f, 0.069845424323f,
+    -0.791329555599f, 1.983600451792f, -0.192270896193f,
+    -0.025949899691f, -0.098913714712f, 1.124863614402f};
+
+// FFmpeg libavcodec/dovi_rpu.c ff_dovi_color_default fallback, used only when
+// the RPU omits the color metadata.
+constexpr float kDefaultP5YccToRgb[9] = {
+    9575.0f / 8192.0f, 0.0f, 14742.0f / 8192.0f,
+    9575.0f / 8192.0f, -1754.0f / 8192.0f, -4383.0f / 8192.0f,
+    9575.0f / 8192.0f, 17372.0f / 8192.0f, 0.0f};
+constexpr float kDefaultP5RgbToLms[9] = {
+    5845.0f / 16384.0f, 9702.0f / 16384.0f, 837.0f / 16384.0f,
+    2568.0f / 16384.0f, 12256.0f / 16384.0f, 1561.0f / 16384.0f,
+    0.0f, 679.0f / 16384.0f, 15705.0f / 16384.0f};
+
+struct DvFallbackPx
+{
+  float y;
+  float cb;
+  float cr;
+};
+
+} // namespace
+
+struct CVideoLayerBridgeDRMPRIME::DvFallbackState
+{
+  struct Buffer
+  {
+    uint32_t handle = 0;
+    uint32_t fbId = 0;
+    uint32_t pitch = 0;
+    uint32_t size = 0;
+    uint8_t* map = nullptr;
+  };
+
+  int drmFd = -1;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  uint32_t format = 0;
+  uint32_t uvOffset = 0;
+  std::array<Buffer, DV_NUM_BUFS> bufs;
+  int bufIdx = 0;
+  uint32_t currentFbId = 0;
+  std::array<uint32_t, 1024> lutY{};
+  std::array<uint32_t, 1024> lutCb{};
+  std::array<uint32_t, 1024> lutCr{};
+  std::array<float, 4096> pqEotf{};
+  std::array<float, 4096> pqOetf{};
+  std::array<float, 4096> hlgEotf{};
+  std::array<float, 4096> toneLut{};
+  float yccM[9]{};
+  float yccOff[3]{};
+  float lmsM[9]{};
+  bool isIpt = false;
+  bool staticLutsReady = false;
+  bool toneLutReady = false;
+  float toneKeyMaxLum = -1.0f;
+  float toneKeyMaxCll = -1.0f;
+  float toneKeyMaxFall = -1.0f;
+  struct ReshapeKey
+  {
+    bool valid = false;
+    int blBits = 0;
+    int denom = 0;
+    std::array<uint8_t, 3> np{};
+    std::array<std::array<uint16_t, 9>, 3> pivots{};
+    std::array<std::array<uint8_t, 8>, 3> mapping{};
+    std::array<std::array<uint8_t, 8>, 3> order{};
+    std::array<std::array<std::array<int64_t, 3>, 8>, 3> coef{};
+    bool operator==(const ReshapeKey& o) const
+    {
+      return valid == o.valid && blBits == o.blBits && denom == o.denom && np == o.np &&
+             pivots == o.pivots && mapping == o.mapping && order == o.order && coef == o.coef;
+    }
+  };
+  ReshapeKey reshapeKey{};
+  bool reshapeKeySet = false;
+
+  std::array<std::thread, DV_NUM_WORKERS - 1> workers;
+  std::mutex poolMtx;
+  std::condition_variable poolStart;
+  std::condition_variable poolDone;
+  int poolGen = 0;
+  int poolRemaining = 0;
+  bool poolQuit = false;
+  bool poolStarted = false;
+  unsigned poolThreads = 1;
+  const uint8_t* jobYBase = nullptr;
+  const uint8_t* jobUvBase = nullptr;
+  uint8_t* jobDstBase = nullptr;
+  uint32_t jobSrcYPitch = 0;
+  uint32_t jobSrcUVPitch = 0;
+  uint32_t jobW = 0;
+  uint32_t jobH = 0;
+  bool jobHdr10 = false;
+  bool jobHlg = false;
+  bool jobP010 = false;
+
+  bool loggedFirst = false;
+  uint64_t frameCount = 0;
+  double avgConvMs = 0.0;
+
+  explicit DvFallbackState(int fd) : drmFd(fd) {}
+  ~DvFallbackState()
+  {
+    StopPool();
+    FreeBuffers();
+  }
+
+  static inline uint32_t Quantize(float v, uint32_t maxValue)
+  {
+    if (!(v > 0.0f))
+      return 0;
+    if (v >= static_cast<float>(maxValue))
+      return maxValue;
+    return static_cast<uint32_t>(v + 0.5f);
+  }
+
+  void FreeBuffers()
+  {
+    for (auto& b : bufs)
+    {
+      if (b.fbId)
+      {
+        drmModeRmFB(drmFd, b.fbId);
+        b.fbId = 0;
+      }
+      if (b.map && b.map != MAP_FAILED)
+      {
+        munmap(b.map, b.size);
+        b.map = nullptr;
+      }
+      if (b.handle)
+      {
+        struct drm_mode_destroy_dumb dd = {};
+        dd.handle = b.handle;
+        ioctl(drmFd, DRM_IOCTL_MODE_DESTROY_DUMB, &dd);
+        b.handle = 0;
+      }
+      b.pitch = 0;
+      b.size = 0;
+    }
+    width = 0;
+    height = 0;
+    format = 0;
+    uvOffset = 0;
+    bufIdx = 0;
+    currentFbId = 0;
+  }
+
+  bool EnsureBuffers(uint32_t w, uint32_t h, uint32_t fmt)
+  {
+    if (width == w && height == h && format == fmt && bufs[0].fbId != 0)
+      return true;
+
+    FreeBuffers();
+    const bool nv15 = fmt == DRM_FORMAT_NV15;
+    if (w < 64 || h < 64 || (w & 3u) || (h & 1u))
+      return false;
+
+    const uint32_t minPitch = nv15 ? ((w + 3u) / 4u) * 5u : w;
+    uint32_t wantPitch = (minPitch + 63u) & ~63u;
+
+    for (auto& b : bufs)
+    {
+      struct drm_mode_create_dumb cd = {};
+      cd.width = w;
+      cd.height = h;
+      // 16bpp dumb memory is enough for both NV12 (1.5 B/px) and NV15 (1.875 B/px).
+      cd.bpp = 16;
+      if (ioctl(drmFd, DRM_IOCTL_MODE_CREATE_DUMB, &cd) < 0)
+      {
+        CLog::Log(LOGERROR,
+                  "CVideoLayerBridgeDRMPRIME: DV fallback CREATE_DUMB {}x{} bpp={} failed: {}", w, h,
+                  cd.bpp, strerror(errno));
+        FreeBuffers();
+        return false;
+      }
+      b.handle = cd.handle;
+      b.size = cd.size;
+
+      uint32_t pitch = wantPitch;
+      const uint64_t maxPitch =
+          (static_cast<uint64_t>(cd.size) * 2u) / (static_cast<uint64_t>(h) * 3u);
+      if (pitch > maxPitch)
+        pitch = static_cast<uint32_t>(maxPitch & ~63u);
+      if (pitch < minPitch)
+      {
+        CLog::Log(LOGERROR,
+                  "CVideoLayerBridgeDRMPRIME: DV fallback dumb pitch too small {} < {} (size {})",
+                  pitch, minPitch, cd.size);
+        FreeBuffers();
+        return false;
+      }
+      b.pitch = pitch;
+
+      struct drm_mode_map_dumb md = {};
+      md.handle = cd.handle;
+      if (ioctl(drmFd, DRM_IOCTL_MODE_MAP_DUMB, &md) < 0)
+      {
+        CLog::Log(LOGERROR, "CVideoLayerBridgeDRMPRIME: DV fallback MAP_DUMB failed: {}",
+                  strerror(errno));
+        FreeBuffers();
+        return false;
+      }
+      b.map = static_cast<uint8_t*>(
+          mmap(nullptr, b.size, PROT_READ | PROT_WRITE, MAP_SHARED, drmFd, md.offset));
+      if (b.map == MAP_FAILED)
+      {
+        b.map = nullptr;
+        CLog::Log(LOGERROR, "CVideoLayerBridgeDRMPRIME: DV fallback mmap failed: {}",
+                  strerror(errno));
+        FreeBuffers();
+        return false;
+      }
+
+      uint32_t handles[2] = {b.handle, b.handle};
+      uint32_t pitches[2] = {pitch, pitch};
+      uint32_t offsets[2] = {0, pitch * h};
+      if (drmModeAddFB2(drmFd, w, h, fmt, handles, pitches, offsets, &b.fbId, 0) != 0)
+      {
+        CLog::Log(LOGERROR, "CVideoLayerBridgeDRMPRIME: DV fallback AddFB2 fmt={:#x} {}x{} failed: {}",
+                  fmt, w, h, strerror(errno));
+        FreeBuffers();
+        return false;
+      }
+    }
+
+    width = w;
+    height = h;
+    format = fmt;
+    uvOffset = bufs[0].pitch * h;
+    bufIdx = 0;
+    currentFbId = 0;
+    return true;
+  }
+
+  void BuildToneLut(float maxLum, float maxCll, float maxFall)
+  {
+    maxLum = std::clamp(maxLum, 100.0f, 10000.0f);
+    maxCll = std::clamp(maxCll, 1.0f, 10000.0f);
+    maxFall = std::clamp(maxFall, 1.0f, maxCll);
+    float lum = 0.5f * std::min(maxCll, maxLum) + 0.2f * std::max(maxCll, maxLum) +
+                0.3f * maxFall;
+    lum = std::clamp(lum, 100.0f, 4000.0f);
+    const float wp = lum / 100.0f;
+    const float hableWp = HableCurve(wp);
+    for (int i = 0; i < 4096; ++i)
+    {
+      const float t = static_cast<float>(i) / 4095.0f;
+      const float lin = t * t;
+      const float nits = lin * 10000.0f;
+      const float x = nits / 50.0f;
+      float v = HableCurve(x) / hableWp;
+      v = std::clamp(v, 0.0f, 1.0f);
+      toneLut[i] = std::pow(v, 1.0f / 2.2f);
+    }
+  }
+
+  void InitStaticLuts()
+  {
+    if (staticLutsReady)
+      return;
+    for (int i = 0; i < 4096; ++i)
+    {
+      const float e = static_cast<float>(i) / 4095.0f;
+      pqEotf[i] = PqEotfNorm(e);
+      const float t = e;
+      const float lin = (t * t) * (t * t);
+      pqOetf[i] = PqOetfNorm(lin);
+      constexpr float hlgA = 0.17883277f;
+      constexpr float hlgB = 0.28466892f;
+      constexpr float hlgC = 0.55991073f;
+      const float hlgLin =
+          e <= 0.5f ? (e * e) / 3.0f : (std::exp((e - hlgC) / hlgA) + hlgB) / 12.0f;
+      // HLG reference peak is 1000 nits; toneLut expects PQ-linear normalized to 10000 nits.
+      hlgEotf[i] = hlgLin * 0.1f;
+    }
+    staticLutsReady = true;
+  }
+
+  void RebuildToneLut(float maxLum, float maxCll, float maxFall)
+  {
+    if (toneLutReady && maxLum == toneKeyMaxLum && maxCll == toneKeyMaxCll &&
+        maxFall == toneKeyMaxFall)
+      return;
+    BuildToneLut(maxLum, maxCll, maxFall);
+    toneKeyMaxLum = maxLum;
+    toneKeyMaxCll = maxCll;
+    toneKeyMaxFall = maxFall;
+    toneLutReady = true;
+  }
+
+  void RebuildPreshifted(const AVDOVIMetadata* dovi,
+                         const AVDOVIRpuDataHeader* hdr,
+                         const AVDOVIDataMapping* dm)
+  {
+    ReshapeKey key;
+    key.valid = true;
+    key.blBits = hdr->bl_bit_depth ? hdr->bl_bit_depth : 10;
+    key.denom = hdr->coef_log2_denom ? hdr->coef_log2_denom : 23;
+    for (int c = 0; c < 3; ++c)
+    {
+      const AVDOVIReshapingCurve& cv = dm->curves[c];
+      const int np = std::clamp<int>(cv.num_pivots, 0, AV_DOVI_MAX_PIECES + 1);
+      key.np[c] = static_cast<uint8_t>(np);
+      for (int i = 0; i < np; ++i)
+        key.pivots[c][i] = cv.pivots[i];
+      const int pieces = std::clamp(np - 1, 0, AV_DOVI_MAX_PIECES);
+      for (int p = 0; p < pieces; ++p)
+      {
+        key.mapping[c][p] = static_cast<uint8_t>(cv.mapping_idc[p]);
+        if (cv.mapping_idc[p] == AV_DOVI_MAPPING_POLYNOMIAL)
+        {
+          const int ord = std::clamp<int>(cv.poly_order[p], 0, 2);
+          key.order[c][p] = cv.poly_order[p];
+          for (int k = 0; k <= ord; ++k)
+            key.coef[c][p][k] = cv.poly_coef[p][k];
+        }
+      }
+    }
+    if (reshapeKeySet && key == reshapeKey)
+      return;
+    BuildPreshiftedLuts(dovi, lutY.data(), lutCb.data(), lutCr.data());
+    reshapeKey = key;
+    reshapeKeySet = true;
+  }
+
+  void RebuildTablesNonDv(const VideoPicture& picture)
+  {
+    InitStaticLuts();
+    isIpt = false;
+    float maxLum = 1000.0f;
+    float maxCll = 1000.0f;
+    float maxFall = 400.0f;
+    if (picture.hasDisplayMetadata && picture.displayMetadata.has_luminance &&
+        picture.displayMetadata.max_luminance.den != 0)
+    {
+      const double ml = av_q2d(picture.displayMetadata.max_luminance);
+      if (ml > 0.0)
+      {
+        maxLum = static_cast<float>(ml);
+        maxCll = maxLum;
+      }
+    }
+    if (picture.hasLightMetadata)
+    {
+      if (picture.lightMetadata.MaxCLL > 0)
+        maxCll = static_cast<float>(picture.lightMetadata.MaxCLL);
+      if (picture.lightMetadata.MaxFALL > 0)
+        maxFall = static_cast<float>(picture.lightMetadata.MaxFALL);
+    }
+    RebuildToneLut(maxLum, maxCll, maxFall);
+  }
+
+  void RebuildTables(const AVDOVIMetadata* dovi)
+  {
+    InitStaticLuts();
+    const AVDOVIRpuDataHeader* hdr = av_dovi_get_header(dovi);
+    const AVDOVIDataMapping* dm = av_dovi_get_mapping(dovi);
+    RebuildPreshifted(dovi, hdr, dm);
+    const AVDOVIColorMetadata* cm = av_dovi_get_color(dovi);
+    isIpt = ClassifyDvSource(dovi, 0) == DvSourceType::IPT;
+
+    auto q2f = [](const AVRational& r) { return static_cast<float>(av_q2d(r)); };
+
+    bool haveYcc = false;
+    bool haveLms = false;
+    if (cm)
+    {
+      for (int i = 0; i < 9; ++i)
+      {
+        yccM[i] = q2f(cm->ycc_to_rgb_matrix[i]);
+        lmsM[i] = q2f(cm->rgb_to_lms_matrix[i]);
+        if (yccM[i] != 0.0f)
+          haveYcc = true;
+        if (lmsM[i] != 0.0f)
+          haveLms = true;
+      }
+      for (int i = 0; i < 3; ++i)
+        yccOff[i] = q2f(cm->ycc_to_rgb_offset[i]);
+    }
+    if (!haveYcc)
+    {
+      for (int i = 0; i < 9; ++i)
+        yccM[i] = kDefaultP5YccToRgb[i];
+      yccOff[0] = 0.0625f;
+      yccOff[1] = 0.5f;
+      yccOff[2] = 0.5f;
+    }
+    if (!haveLms)
+    {
+      for (int i = 0; i < 9; ++i)
+        lmsM[i] = kDefaultP5RgbToLms[i];
+    }
+
+    if (isIpt)
+    {
+      // M = fixed LMS->RGB * RPU rgb->LMS, so the hot loop applies one 3x3.
+      float m[9];
+      for (int r = 0; r < 3; ++r)
+      {
+        for (int c = 0; c < 3; ++c)
+        {
+          m[r * 3 + c] = kLmsToRgb[r * 3 + 0] * lmsM[0 * 3 + c] +
+                         kLmsToRgb[r * 3 + 1] * lmsM[1 * 3 + c] +
+                         kLmsToRgb[r * 3 + 2] * lmsM[2 * 3 + c];
+        }
+      }
+      std::memcpy(lmsM, m, sizeof(m));
+    }
+
+    // Match CToneMappers::GetLuminanceValue() (Kodi Hable): 0.5*min(maxCLL,maxLum) +
+    // 0.2*max(maxCLL,maxLum) + 0.3*maxFALL, sourced from RPU L6/L1/color metadata.
+    const AVDOVIDmData* l1 = av_dovi_find_level(dovi, 1);
+    const AVDOVIDmData* l6 = av_dovi_find_level(dovi, 6);
+    const AVDOVIColorMetadata* cmeta = av_dovi_get_color(dovi);
+    float maxLum = 1000.0f;
+    float maxCll = 1000.0f;
+    float maxFall = 400.0f;
+    if (l6 && l6->l6.max_luminance > 0)
+    {
+      maxLum = static_cast<float>(l6->l6.max_luminance);
+      maxCll = l6->l6.max_cll > 0 ? static_cast<float>(l6->l6.max_cll) : maxLum;
+      maxFall = l6->l6.max_fall > 0 ? static_cast<float>(l6->l6.max_fall) : maxCll;
+    }
+    else if (l1 && l1->l1.max_pq > 0 && l1->l1.max_pq <= 4095)
+    {
+      maxLum = PqEotfNorm(static_cast<float>(l1->l1.max_pq) / 4095.0f) * 10000.0f;
+      maxCll = maxLum;
+      maxFall = (l1->l1.avg_pq > 0 && l1->l1.avg_pq <= 4095)
+                    ? PqEotfNorm(static_cast<float>(l1->l1.avg_pq) / 4095.0f) * 10000.0f
+                    : maxLum;
+    }
+    else if (cmeta && cmeta->source_max_pq > 0 && cmeta->source_max_pq <= 4095)
+    {
+      maxLum = PqEotfNorm(static_cast<float>(cmeta->source_max_pq) / 4095.0f) * 10000.0f;
+      maxCll = maxLum;
+      maxFall = maxLum;
+    }
+    RebuildToneLut(maxLum, maxCll, maxFall);
+  }
+
+  inline uint32_t PqCodeIdx(float v) const
+  {
+    v = std::clamp(v, 0.0f, 1.0f);
+    return static_cast<uint32_t>(v * 4095.0f + 0.5f);
+  }
+
+  // Convert 4 adjacent luma pixels of one row (sharing two 4:2:0 chroma pairs).
+  // Arrays keep the matrix arithmetic auto-vectorizable on aarch64/x86; table
+  // lookups are nearest-neighbour (4096 entries is well below 10-bit output
+  // quantisation error).
+  inline void Convert4(const uint8_t* yRow,
+                       uint32_t x,
+                       uint32_t c0,
+                       uint32_t c1,
+                       uint32_t c2,
+                       uint32_t c3,
+                       bool hdr10Out,
+                       bool hlgIn,
+                       bool p010,
+                       float oy[4],
+                       float ocb[4],
+                       float ocr[4]) const
+  {
+    float r[4];
+    float g[4];
+    float b[4];
+
+    if (isIpt)
+    {
+      float v0[4];
+      float v1[4];
+      float v2[4];
+      const uint32_t cbl0 = lutCb[c0];
+      const uint32_t crl0 = lutCr[c1];
+      const uint32_t cbl1 = lutCb[c2];
+      const uint32_t crl1 = lutCr[c3];
+      const float cb0 =
+          static_cast<float>(((cbl0 >> 12) & 0xFF0u) | ((cbl0 >> 4) & 0xFu)) * (1.0f / 4096.0f) -
+          yccOff[1];
+      const float cr0 =
+          static_cast<float>(((crl0 >> 12) & 0xFF0u) | ((crl0 >> 4) & 0xFu)) * (1.0f / 4096.0f) -
+          yccOff[2];
+      const float cb1 =
+          static_cast<float>(((cbl1 >> 12) & 0xFF0u) | ((cbl1 >> 4) & 0xFu)) * (1.0f / 4096.0f) -
+          yccOff[1];
+      const float cr1 =
+          static_cast<float>(((crl1 >> 12) & 0xFF0u) | ((crl1 >> 4) & 0xFu)) * (1.0f / 4096.0f) -
+          yccOff[2];
+      v1[0] = v1[1] = cb0;
+      v1[2] = v1[3] = cb1;
+      v2[0] = v2[1] = cr0;
+      v2[2] = v2[3] = cr1;
+      for (int k = 0; k < 4; ++k)
+      {
+        const uint32_t yl = lutY[ReadSourceSample(yRow, x + k, p010)];
+        const uint32_t y12 = ((yl >> 4) & 0xFF0u) | (yl & 0xFu);
+        v0[k] = static_cast<float>(y12) * (1.0f / 4096.0f) - yccOff[0];
+      }
+
+      float rp[4];
+      float gp[4];
+      float bp[4];
+      for (int k = 0; k < 4; ++k)
+      {
+        rp[k] = yccM[0] * v0[k] + yccM[1] * v1[k] + yccM[2] * v2[k];
+        gp[k] = yccM[3] * v0[k] + yccM[4] * v1[k] + yccM[5] * v2[k];
+        bp[k] = yccM[6] * v0[k] + yccM[7] * v1[k] + yccM[8] * v2[k];
+      }
+      float rl[4];
+      float gl[4];
+      float bl[4];
+      for (int k = 0; k < 4; ++k)
+      {
+        rl[k] = pqEotf[PqCodeIdx(rp[k])];
+        gl[k] = pqEotf[PqCodeIdx(gp[k])];
+        bl[k] = pqEotf[PqCodeIdx(bp[k])];
+      }
+      for (int k = 0; k < 4; ++k)
+      {
+        r[k] = std::clamp(lmsM[0] * rl[k] + lmsM[1] * gl[k] + lmsM[2] * bl[k], 0.0f, 1.0f);
+        g[k] = std::clamp(lmsM[3] * rl[k] + lmsM[4] * gl[k] + lmsM[5] * bl[k], 0.0f, 1.0f);
+        b[k] = std::clamp(lmsM[6] * rl[k] + lmsM[7] * gl[k] + lmsM[8] * bl[k], 0.0f, 1.0f);
+      }
+    }
+    else
+    {
+      const float cb0 = (static_cast<float>(c0) - 512.0f) / 896.0f;
+      const float cr0 = (static_cast<float>(c1) - 512.0f) / 896.0f;
+      const float cb1 = (static_cast<float>(c2) - 512.0f) / 896.0f;
+      const float cr1 = (static_cast<float>(c3) - 512.0f) / 896.0f;
+      float rp[4];
+      float gp[4];
+      float bp[4];
+      for (int k = 0; k < 4; ++k)
+      {
+        const float y = (static_cast<float>(ReadSourceSample(yRow, x + k, p010)) - 64.0f) / 876.0f;
+        const float cb = (k < 2) ? cb0 : cb1;
+        const float cr = (k < 2) ? cr0 : cr1;
+        rp[k] = y + 1.4746f * cr;
+        gp[k] = y - 0.164553f * cb - 0.571353f * cr;
+        bp[k] = y + 1.8814f * cb;
+      }
+      const float* eotf = hlgIn ? hlgEotf.data() : pqEotf.data();
+      for (int k = 0; k < 4; ++k)
+      {
+        r[k] = std::clamp(eotf[PqCodeIdx(rp[k])], 0.0f, 1.0f);
+        g[k] = std::clamp(eotf[PqCodeIdx(gp[k])], 0.0f, 1.0f);
+        b[k] = std::clamp(eotf[PqCodeIdx(bp[k])], 0.0f, 1.0f);
+      }
+    }
+
+    if (hdr10Out)
+    {
+      float rp[4];
+      float gp[4];
+      float bp[4];
+      for (int k = 0; k < 4; ++k)
+      {
+        const float tr = std::sqrt(std::sqrt(r[k]));
+        const float tg = std::sqrt(std::sqrt(g[k]));
+        const float tb = std::sqrt(std::sqrt(b[k]));
+        rp[k] = pqOetf[static_cast<uint32_t>(tr * 4095.0f + 0.5f)];
+        gp[k] = pqOetf[static_cast<uint32_t>(tg * 4095.0f + 0.5f)];
+        bp[k] = pqOetf[static_cast<uint32_t>(tb * 4095.0f + 0.5f)];
+      }
+      for (int k = 0; k < 4; ++k)
+      {
+        oy[k] = 0.2627f * rp[k] + 0.6780f * gp[k] + 0.0593f * bp[k];
+        ocb[k] = (bp[k] - oy[k]) / 1.8814f;
+        ocr[k] = (rp[k] - oy[k]) / 1.4746f;
+      }
+      return;
+    }
+
+    // BT.2020 linear -> BT.709 linear -> Hable tone map -> gamma 1/2.2 (Kodi shader).
+    float r7[4];
+    float g7[4];
+    float b7[4];
+    for (int k = 0; k < 4; ++k)
+    {
+      r7[k] = 1.660491f * r[k] - 0.587641f * g[k] - 0.072850f * b[k];
+      g7[k] = -0.124550f * r[k] + 1.132900f * g[k] - 0.008350f * b[k];
+      b7[k] = -0.018151f * r[k] - 0.100579f * g[k] + 1.118730f * b[k];
+    }
+    float rd[4];
+    float gd[4];
+    float bd[4];
+    for (int k = 0; k < 4; ++k)
+    {
+      const float tr = std::sqrt(std::clamp(r7[k], 0.0f, 1.0f));
+      const float tg = std::sqrt(std::clamp(g7[k], 0.0f, 1.0f));
+      const float tb = std::sqrt(std::clamp(b7[k], 0.0f, 1.0f));
+      rd[k] = toneLut[static_cast<uint32_t>(tr * 4095.0f + 0.5f)];
+      gd[k] = toneLut[static_cast<uint32_t>(tg * 4095.0f + 0.5f)];
+      bd[k] = toneLut[static_cast<uint32_t>(tb * 4095.0f + 0.5f)];
+    }
+    for (int k = 0; k < 4; ++k)
+    {
+      oy[k] = 0.2126f * rd[k] + 0.7152f * gd[k] + 0.0722f * bd[k];
+      ocb[k] = (bd[k] - oy[k]) / 1.8556f;
+      ocr[k] = (rd[k] - oy[k]) / 1.5748f;
+    }
+  }
+
+  void ConvertRows(const uint8_t* yBase,
+                   const uint8_t* uvBase,
+                   uint32_t srcYPitch,
+                   uint32_t srcUVPitch,
+                   uint32_t w,
+                   uint32_t yStart,
+                   uint32_t yEnd,
+                   bool hdr10Out,
+                   bool hlgIn,
+                   bool p010,
+                   uint8_t* dstBase) const
+  {
+    // Destination FB pitch is in bytes (NV15 pitch != width, NV12 pitch may be 64B aligned).
+    const uint32_t dstPitch = bufs[0].pitch;
+    const uint32_t uvPlane = uvOffset;
+
+    for (uint32_t y = yStart; y < yEnd; y += 2)
+    {
+      const uint8_t* yRow0 = yBase + static_cast<size_t>(y) * srcYPitch;
+      const uint8_t* yRow1 = yBase + static_cast<size_t>(y + 1) * srcYPitch;
+      const uint8_t* uvRow = uvBase + static_cast<size_t>(y >> 1) * srcUVPitch;
+      uint8_t* outY0 = dstBase + static_cast<size_t>(y) * dstPitch;
+      uint8_t* outY1 = dstBase + static_cast<size_t>(y + 1) * dstPitch;
+      uint8_t* outUV = dstBase + uvPlane + static_cast<size_t>(y >> 1) * dstPitch;
+
+      for (uint32_t x = 0; x < w; x += 4)
+      {
+        // Source NV15 UV row stores Cb,Cr pairs: sample x=Cb0, x+1=Cr0, x+2=Cb1, x+3=Cr1.
+        const uint32_t c0 = ReadSourceSample(uvRow, x + 0, p010);
+        const uint32_t c1 = ReadSourceSample(uvRow, x + 1, p010);
+        const uint32_t c2 = ReadSourceSample(uvRow, x + 2, p010);
+        const uint32_t c3 = ReadSourceSample(uvRow, x + 3, p010);
+
+        float y0[4], cb0[4], cr0[4];
+        float y1[4], cb1[4], cr1[4];
+        Convert4(yRow0, x, c0, c1, c2, c3, hdr10Out, hlgIn, p010, y0, cb0, cr0);
+        Convert4(yRow1, x, c0, c1, c2, c3, hdr10Out, hlgIn, p010, y1, cb1, cr1);
+
+        const float avgCb0 = (cb0[0] + cb0[1] + cb1[0] + cb1[1]) * 0.25f;
+        const float avgCr0 = (cr0[0] + cr0[1] + cr1[0] + cr1[1]) * 0.25f;
+        const float avgCb1 = (cb0[2] + cb0[3] + cb1[2] + cb1[3]) * 0.25f;
+        const float avgCr1 = (cr0[2] + cr0[3] + cr1[2] + cr1[3]) * 0.25f;
+
+        if (hdr10Out)
+        {
+          uint32_t yOut0[4];
+          uint32_t yOut1[4];
+          for (int k = 0; k < 4; ++k)
+          {
+            yOut0[k] = Quantize(64.0f + 876.0f * y0[k], 1023u);
+            yOut1[k] = Quantize(64.0f + 876.0f * y1[k], 1023u);
+          }
+          const uint32_t u0 = Quantize(512.0f + 896.0f * avgCb0, 1023u);
+          const uint32_t v0 = Quantize(512.0f + 896.0f * avgCr0, 1023u);
+          const uint32_t u1 = Quantize(512.0f + 896.0f * avgCb1, 1023u);
+          const uint32_t v1 = Quantize(512.0f + 896.0f * avgCr1, 1023u);
+          StoreNv15Group(outY0 + (x >> 2) * 5u, yOut0[0], yOut0[1], yOut0[2], yOut0[3]);
+          StoreNv15Group(outY1 + (x >> 2) * 5u, yOut1[0], yOut1[1], yOut1[2], yOut1[3]);
+          StoreNv15Group(outUV + (x >> 2) * 5u, u0, v0, u1, v1);
+        }
+        else
+        {
+          for (int k = 0; k < 4; ++k)
+          {
+            outY0[x + k] = static_cast<uint8_t>(Quantize(16.0f + 219.0f * y0[k], 255u));
+            outY1[x + k] = static_cast<uint8_t>(Quantize(16.0f + 219.0f * y1[k], 255u));
+          }
+          outUV[x + 0] = static_cast<uint8_t>(Quantize(128.0f + 224.0f * avgCb0, 255u));
+          outUV[x + 1] = static_cast<uint8_t>(Quantize(128.0f + 224.0f * avgCr0, 255u));
+          outUV[x + 2] = static_cast<uint8_t>(Quantize(128.0f + 224.0f * avgCb1, 255u));
+          outUV[x + 3] = static_cast<uint8_t>(Quantize(128.0f + 224.0f * avgCr1, 255u));
+        }
+      }
+    }
+  }
+
+  void StartPool()
+  {
+    if (poolStarted)
+      return;
+    unsigned hw = std::thread::hardware_concurrency();
+    poolThreads = std::clamp(hw ? hw : 1u, 1u, static_cast<unsigned>(DV_NUM_WORKERS));
+    poolQuit = false;
+    poolGen = 0;
+    poolRemaining = 0;
+    for (unsigned i = 1; i < poolThreads; ++i)
+      workers[i - 1] = std::thread([this, i]() { WorkerLoop(static_cast<int>(i - 1)); });
+    poolStarted = true;
+  }
+
+  void StopPool()
+  {
+    if (!poolStarted)
+      return;
+    {
+      std::lock_guard<std::mutex> lk(poolMtx);
+      poolQuit = true;
+    }
+    poolStart.notify_all();
+    for (unsigned i = 1; i < poolThreads; ++i)
+    {
+      if (workers[i - 1].joinable())
+        workers[i - 1].join();
+    }
+    poolStarted = false;
+    poolThreads = 1;
+  }
+
+  void WorkerLoop(int idx)
+  {
+    int myGen = 0;
+    for (;;)
+    {
+      const uint8_t* yBase;
+      const uint8_t* uvBase;
+      uint8_t* dstBase;
+      uint32_t srcYPitch;
+      uint32_t srcUVPitch;
+      uint32_t w;
+      uint32_t h;
+      bool hdr10Out;
+      bool hlgIn;
+      bool p010;
+      unsigned nthreads;
+      {
+        std::unique_lock<std::mutex> lk(poolMtx);
+        poolStart.wait(lk, [&] { return poolQuit || poolGen != myGen; });
+        if (poolQuit)
+          return;
+        myGen = poolGen;
+        yBase = jobYBase;
+        uvBase = jobUvBase;
+        dstBase = jobDstBase;
+        srcYPitch = jobSrcYPitch;
+        srcUVPitch = jobSrcUVPitch;
+        w = jobW;
+        h = jobH;
+        hdr10Out = jobHdr10;
+        hlgIn = jobHlg;
+        p010 = jobP010;
+        nthreads = poolThreads;
+      }
+      const uint32_t pairs = h / 2;
+      const uint32_t p0 = (pairs * static_cast<uint32_t>(idx + 1)) / nthreads;
+      const uint32_t p1 = (pairs * static_cast<uint32_t>(idx + 2)) / nthreads;
+      ConvertRows(yBase, uvBase, srcYPitch, srcUVPitch, w, p0 * 2, p1 * 2, hdr10Out, hlgIn, p010,
+                  dstBase);
+      {
+        std::lock_guard<std::mutex> lk(poolMtx);
+        if (--poolRemaining == 0)
+          poolDone.notify_one();
+      }
+    }
+  }
+
+  void ConvertFrame(const uint8_t* yBase,
+                    const uint8_t* uvBase,
+                    uint32_t srcYPitch,
+                    uint32_t srcUVPitch,
+                    uint32_t w,
+                    uint32_t h,
+                    bool hdr10Out,
+                    bool hlgIn,
+                    bool p010,
+                    uint8_t* dstBase)
+  {
+    unsigned hw = std::thread::hardware_concurrency();
+    const unsigned wantThreads =
+        std::clamp(hw ? hw : 1u, 1u, static_cast<unsigned>(DV_NUM_WORKERS));
+    if (h < 256 || wantThreads <= 1)
+    {
+      ConvertRows(yBase, uvBase, srcYPitch, srcUVPitch, w, 0, h, hdr10Out, hlgIn, p010, dstBase);
+      return;
+    }
+    StartPool();
+    if (poolThreads <= 1)
+    {
+      ConvertRows(yBase, uvBase, srcYPitch, srcUVPitch, w, 0, h, hdr10Out, hlgIn, p010, dstBase);
+      return;
+    }
+
+    const uint32_t pairs = h / 2;
+    {
+      std::lock_guard<std::mutex> lk(poolMtx);
+      jobYBase = yBase;
+      jobUvBase = uvBase;
+      jobDstBase = dstBase;
+      jobSrcYPitch = srcYPitch;
+      jobSrcUVPitch = srcUVPitch;
+      jobW = w;
+      jobH = h;
+      jobHdr10 = hdr10Out;
+      jobHlg = hlgIn;
+      jobP010 = p010;
+      poolRemaining = static_cast<int>(poolThreads - 1);
+      ++poolGen;
+    }
+    poolStart.notify_all();
+    const uint32_t p1 = pairs / poolThreads;
+    ConvertRows(yBase, uvBase, srcYPitch, srcUVPitch, w, 0, p1 * 2, hdr10Out, hlgIn, p010,
+                dstBase);
+    {
+      std::unique_lock<std::mutex> lk(poolMtx);
+      poolDone.wait(lk, [&] { return poolRemaining == 0; });
+    }
+  }
+
+};
+
+namespace
+{
+
+const char* DvFallbackModeName(DvOutputMode mode)
+{
+  switch (mode)
+  {
+    case DvOutputMode::HDR10_FALLBACK:
+      return "HDR10_FALLBACK";
+    case DvOutputMode::SDR_FALLBACK:
+      return "SDR_FALLBACK";
+    case DvOutputMode::TV_TUNNEL:
+      return "TV_TUNNEL";
+    default:
+      return "NORMAL";
+  }
 }
 
 void PatchMetadata3072(uint8_t* fb, uint32_t width, uint32_t pitch, const uint8_t pkt[128])
@@ -1310,6 +2220,7 @@ CVideoLayerBridgeDRMPRIME::CVideoLayerBridgeDRMPRIME(std::shared_ptr<CDRMAtomic>
 CVideoLayerBridgeDRMPRIME::~CVideoLayerBridgeDRMPRIME()
 {
   DestroyDvTunnel();
+  DestroyDvFallback();
 
   Release(m_prev_buffer);
   Release(m_buffer);
@@ -1334,6 +2245,13 @@ void CVideoLayerBridgeDRMPRIME::DestroyDvTunnel()
   m_dvTunnel.reset();
 }
 
+void CVideoLayerBridgeDRMPRIME::DestroyDvFallback()
+{
+  m_dvFallbackFbId = 0;
+  m_dvFallbackReleasePending = false;
+  m_dvFallback.reset();
+}
+
 void CVideoLayerBridgeDRMPRIME::Disable()
 {
   if (m_DRM)
@@ -1354,12 +2272,13 @@ void CVideoLayerBridgeDRMPRIME::Disable()
   }
 
   auto plane = m_DRM->GetVideoPlane();
-  if (!plane)
-    return;
-
-  // disable video plane
-  m_DRM->AddProperty(plane, "FB_ID", 0);
-  m_DRM->AddProperty(plane, "CRTC_ID", 0);
+  if (plane)
+  {
+    // disable video plane
+    m_DRM->AddProperty(plane, "FB_ID", 0);
+    m_DRM->AddProperty(plane, "CRTC_ID", 0);
+  }
+  DestroyDvFallback();
 }
 
 void CVideoLayerBridgeDRMPRIME::Acquire(CVideoBufferDRMPRIME* buffer, uint32_t fbId)
@@ -1981,6 +2900,134 @@ bool CVideoLayerBridgeDRMPRIME::RenderDvTunnelFrame(CVideoBufferDRMPRIME* buffer
   return true;
 }
 
+
+bool CVideoLayerBridgeDRMPRIME::RenderDvFallbackFrame(CVideoBufferDRMPRIME* buffer,
+                                                      uint32_t& fbId,
+                                                      uint32_t& fbWidth,
+                                                      uint32_t& fbHeight)
+{
+  if (m_dvFallbackPath == DvFallbackPath::NONE)
+    return false;
+  const bool nonDv = m_dvFallbackPath == DvFallbackPath::HDR10_TO_SDR;
+  const bool hdr10Out = m_dvFallbackPath == DvFallbackPath::HDR10;
+  const DvOutputMode mode =
+      hdr10Out ? DvOutputMode::HDR10_FALLBACK : DvOutputMode::SDR_FALLBACK;
+
+  if (!buffer->AcquireDescriptor())
+    return false;
+
+  AVDRMFrameDescriptor* desc = buffer->GetDescriptor();
+  const uint32_t layerFmt = (desc && desc->nb_layers >= 1) ? desc->layers[0].format : 0;
+  const bool srcNv15 = layerFmt == DRM_FORMAT_NV15;
+  const bool srcP010 = nonDv && layerFmt == DRM_FORMAT_P010;
+  if (!desc || desc->nb_objects < 1 || desc->nb_layers < 1 || desc->layers[0].nb_planes < 2 ||
+      desc->objects[0].format_modifier != DRM_FORMAT_MOD_LINEAR || (!srcNv15 && !srcP010))
+  {
+    buffer->ReleaseDescriptor();
+    return false;
+  }
+
+  const AVFrame* avf = buffer->GetAVFrame();
+  if (!avf)
+  {
+    buffer->ReleaseDescriptor();
+    return false;
+  }
+
+  const AVDOVIMetadata* dovi = nullptr;
+  bool isIpt = false;
+  bool hlgIn = false;
+  if (!nonDv)
+  {
+    const AVFrameSideData* doviSd = av_frame_get_side_data(avf, AV_FRAME_DATA_DOVI_METADATA);
+    if (!doviSd || !doviSd->data)
+    {
+      buffer->ReleaseDescriptor();
+      return false;
+    }
+    dovi = reinterpret_cast<const AVDOVIMetadata*>(doviSd->data);
+    isIpt = ClassifyDvSource(dovi, 0) == DvSourceType::IPT;
+    hlgIn = !isIpt && avf->color_trc == AVCOL_TRC_ARIB_STD_B67;
+
+    // Defensive: HDR10 fallback conversion is only selected for IPT sources in Configure().
+    if (hdr10Out && !isIpt)
+    {
+      buffer->ReleaseDescriptor();
+      return false;
+    }
+  }
+  else
+  {
+    hlgIn = buffer->GetPicture().hdrToSdrHlg;
+  }
+
+  const uint32_t srcW = buffer->GetWidth();
+  const uint32_t srcH = buffer->GetHeight();
+  const uint32_t outFmt = hdr10Out ? DRM_FORMAT_NV15 : DRM_FORMAT_NV12;
+  if (!m_dvFallback)
+    m_dvFallback = std::make_unique<DvFallbackState>(m_DRM->GetFileDescriptor());
+
+  if (!m_dvFallback->EnsureBuffers(srcW, srcH, outFmt))
+  {
+    buffer->ReleaseDescriptor();
+    return false;
+  }
+
+  const int fd0 = desc->objects[0].fd;
+  const size_t sz = desc->objects[0].size;
+  auto* src = static_cast<uint8_t*>(mmap(nullptr, sz, PROT_READ, MAP_SHARED, fd0, 0));
+  if (src == MAP_FAILED)
+  {
+    buffer->ReleaseDescriptor();
+    return false;
+  }
+
+  struct dma_buf_sync syncStart = {DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ};
+  ioctl(fd0, DMA_BUF_IOCTL_SYNC, &syncStart);
+
+  const uint32_t yPitch = static_cast<uint32_t>(desc->layers[0].planes[0].pitch);
+  const uint32_t uvPitch = static_cast<uint32_t>(desc->layers[0].planes[1].pitch);
+  const uint8_t* yBase = src + desc->layers[0].planes[0].offset;
+  const uint8_t* uvBase = src + desc->layers[0].planes[1].offset;
+
+  const auto t0 = std::chrono::steady_clock::now();
+  if (nonDv)
+    m_dvFallback->RebuildTablesNonDv(buffer->GetPicture());
+  else
+    m_dvFallback->RebuildTables(dovi);
+  const int outIdx = (m_dvFallback->bufIdx + 1) % DV_NUM_BUFS;
+  auto& ob = m_dvFallback->bufs[outIdx];
+  m_dvFallback->ConvertFrame(yBase, uvBase, yPitch, uvPitch, srcW, srcH, hdr10Out, hlgIn, srcP010,
+                             ob.map);
+  const double convMs =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  m_dvFallback->frameCount++;
+  m_dvFallback->avgConvMs = m_dvFallback->avgConvMs * 0.9 + convMs * 0.1;
+
+  struct dma_buf_sync syncEnd = {DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ};
+  ioctl(fd0, DMA_BUF_IOCTL_SYNC, &syncEnd);
+  munmap(src, sz);
+  buffer->ReleaseDescriptor();
+
+  m_dvFallback->bufIdx = outIdx;
+  m_dvFallback->currentFbId = ob.fbId;
+  fbId = ob.fbId;
+  fbWidth = srcW;
+  fbHeight = srcH;
+
+  if (!m_dvFallback->loggedFirst || (m_dvFallback->frameCount % 240u) == 0u)
+  {
+    CLog::Log(LOGINFO,
+              "CVideoLayerBridgeDRMPRIME: DV fallback mode={} {}x{} fmt={} src={} ipt={} hlg={} "
+              "conv={:.1f}ms avg={:.1f}ms frame={}",
+              DvFallbackModeName(mode), srcW, srcH, hdr10Out ? "NV15" : "NV12",
+              srcP010 ? "P010" : "NV15", isIpt, hlgIn, convMs, m_dvFallback->avgConvMs,
+              m_dvFallback->frameCount);
+    m_dvFallback->loggedFirst = true;
+  }
+  return true;
+}
+
 void CVideoLayerBridgeDRMPRIME::Configure(CVideoBufferDRMPRIME* buffer)
 {
   // a new renderer generation brings a new buffer pool; old entries can never match again
@@ -2002,6 +3049,58 @@ void CVideoLayerBridgeDRMPRIME::Configure(CVideoBufferDRMPRIME* buffer)
     m_dvTunnel->hasMeta = false;
   }
 
+  // Decide the per-stream DV route once per renderer generation. Non-DV pictures,
+  // P7/P8 HDR10 baselayers and TV-Led tunnel mode all take the unmodified plane path.
+  m_dvFallbackPath = DvFallbackPath::NONE;
+  if (buffer)
+  {
+    const VideoPicture& picture = buffer->GetPicture();
+    const DvSourceType dvSource = picture.dvSource;
+    if (dvSource != DvSourceType::NONE)
+    {
+      if (auto* winSystem = dynamic_cast<CWinSystemGbm*>(CServiceBroker::GetWinSystem()))
+      {
+        const DvOutputMode mode = winSystem->GetDvOutputMode(false);
+        if (mode == DvOutputMode::HDR10_FALLBACK && dvSource == DvSourceType::IPT)
+          m_dvFallbackPath = DvFallbackPath::HDR10;
+        else if (mode == DvOutputMode::SDR_FALLBACK && dvSource == DvSourceType::IPT)
+          m_dvFallbackPath = DvFallbackPath::SDR;
+      }
+    }
+    else if (picture.hdrToSdrFallback)
+    {
+      if (HistbHdrHwEnabled() && !picture.hdrToSdrHlg)
+      {
+        static bool logged = false;
+        if (!logged)
+        {
+          logged = true;
+          CLog::Log(LOGINFO, "HistbHdrHw: skip CPU HDR10->SDR fallback, use VDP hardware path");
+        }
+      }
+      else
+      {
+        static bool loggedHlg = false;
+        if (!loggedHlg && picture.hdrToSdrHlg)
+        {
+          loggedHlg = true;
+          CLog::Log(LOGINFO, "HistbHdrHw: HLG->SDR uses CPU fallback (dedicated HLG hardware LUT not enabled)");
+        }
+        m_dvFallbackPath = DvFallbackPath::HDR10_TO_SDR;
+      }
+    }
+  }
+  if (m_dvFallbackPath == DvFallbackPath::NONE)
+  {
+    if (m_dvFallback && m_dvFallbackFbId == 0)
+      DestroyDvFallback();
+  }
+  else if (m_dvFallback)
+  {
+    m_dvFallback->loggedFirst = false;
+    m_dvFallback->frameCount = 0;
+  }
+
   auto plane = m_DRM->GetVideoPlane();
   if (!plane)
     return;
@@ -2021,6 +3120,12 @@ void CVideoLayerBridgeDRMPRIME::Configure(CVideoBufferDRMPRIME* buffer)
 
 void CVideoLayerBridgeDRMPRIME::SetVideoPlane(CVideoBufferDRMPRIME* buffer, const CRect& destRect)
 {
+  // Safe point to release buffers after the normal plane has replaced the fallback FB.
+  if (m_dvFallbackReleasePending)
+  {
+    DestroyDvFallback();
+  }
+
   if (m_DRM->IsDvTunnelActive())
   {
     if (RenderDvTunnelFrame(buffer, destRect))
@@ -2032,19 +3137,45 @@ void CVideoLayerBridgeDRMPRIME::SetVideoPlane(CVideoBufferDRMPRIME* buffer, cons
     m_DRM->SetDvTunnelFb(0);
   }
 
-  auto plane = m_DRM->GetVideoPlane();
-  if (!plane)
-    return;
+  if (m_dvFallbackPath != DvFallbackPath::NONE)
+  {
+    uint32_t fallbackFb = 0;
+    uint32_t fallbackW = 0;
+    uint32_t fallbackH = 0;
+    if (RenderDvFallbackFrame(buffer, fallbackFb, fallbackW, fallbackH))
+    {
+      m_dvFallbackFbId = fallbackFb;
+      ApplyVideoPlaneFb(fallbackFb, fallbackW, fallbackH, destRect);
+      return;
+    }
+  }
 
   if (!PrepareBuffer(buffer))
     return;
 
-  m_DRM->AddProperty(plane, "FB_ID", m_fb_id);
+  ApplyVideoPlaneFb(m_fb_id, buffer->GetWidth(), buffer->GetHeight(), destRect);
+  if (m_dvFallbackFbId != 0)
+  {
+    m_dvFallbackFbId = 0;
+    m_dvFallbackReleasePending = true;
+  }
+}
+
+void CVideoLayerBridgeDRMPRIME::ApplyVideoPlaneFb(uint32_t fbId,
+                                                  uint32_t width,
+                                                  uint32_t height,
+                                                  const CRect& destRect)
+{
+  auto plane = m_DRM->GetVideoPlane();
+  if (!plane)
+    return;
+
+  m_DRM->AddProperty(plane, "FB_ID", fbId);
   m_DRM->AddProperty(plane, "CRTC_ID", m_DRM->GetCrtc()->GetCrtcId());
   m_DRM->AddProperty(plane, "SRC_X", 0);
   m_DRM->AddProperty(plane, "SRC_Y", 0);
-  m_DRM->AddProperty(plane, "SRC_W", buffer->GetWidth() << 16);
-  m_DRM->AddProperty(plane, "SRC_H", buffer->GetHeight() << 16);
+  m_DRM->AddProperty(plane, "SRC_W", width << 16);
+  m_DRM->AddProperty(plane, "SRC_H", height << 16);
   m_DRM->AddProperty(plane, "CRTC_X", static_cast<int32_t>(destRect.x1) & ~1);
   m_DRM->AddProperty(plane, "CRTC_Y", static_cast<int32_t>(destRect.y1) & ~1);
   m_DRM->AddProperty(plane, "CRTC_W", (static_cast<uint32_t>(destRect.Width()) + 1) & ~1);
@@ -2053,6 +3184,9 @@ void CVideoLayerBridgeDRMPRIME::SetVideoPlane(CVideoBufferDRMPRIME* buffer, cons
 
 void CVideoLayerBridgeDRMPRIME::UpdateVideoPlane()
 {
+  if (m_dvFallbackReleasePending)
+    DestroyDvFallback();
+
   if (m_DRM->IsDvTunnelActive() && m_dvTunnel && m_dvTunnel->currentFbId != 0)
   {
     m_DRM->SetDvTunnelFb(m_dvTunnel->currentFbId);
@@ -2060,6 +3194,16 @@ void CVideoLayerBridgeDRMPRIME::UpdateVideoPlane()
     {
       m_DRM->AddProperty(vplane, "FB_ID", 0);
       m_DRM->AddProperty(vplane, "CRTC_ID", 0);
+    }
+    return;
+  }
+
+  if (m_dvFallbackFbId != 0)
+  {
+    if (auto* vplane = m_DRM->GetVideoPlane())
+    {
+      m_DRM->AddProperty(vplane, "FB_ID", m_dvFallbackFbId);
+      m_DRM->AddProperty(vplane, "CRTC_ID", m_DRM->GetCrtc()->GetCrtcId());
     }
     return;
   }
